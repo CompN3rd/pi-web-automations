@@ -1,3 +1,4 @@
+import type { LocalizationReader } from "@jmfederico/pi-web/plugin-api";
 import type { AutomationRun } from "./contracts.js";
 
 export function automationColor(id: string): string {
@@ -12,8 +13,11 @@ export function costSummary(runs: readonly AutomationRun[]) {
   return { count: runs.length, priced: costs.length, total: costs.length === 0 ? undefined : total, average: costs.length === 0 ? undefined : total / costs.length };
 }
 
-export function formatCost(micros: number | undefined): string {
-  return micros === undefined ? "—" : `$${(micros / 1_000_000).toFixed(4)}`;
+export function formatCost(micros: number | undefined, localization?: Pick<LocalizationReader, "number">): string {
+  if (micros === undefined) return "—";
+  // Pi usage costs are USD regardless of the selected regional conventions.
+  return localization?.number(micros / 1_000_000, { style: "currency", currency: "USD", minimumFractionDigits: 4, maximumFractionDigits: 4 })
+    ?? `$${(micros / 1_000_000).toFixed(4)}`;
 }
 
 export function sessionHref(machineId: string, projectId: string, workspaceId: string, sessionId: string): string {

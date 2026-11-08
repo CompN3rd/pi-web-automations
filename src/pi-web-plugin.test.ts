@@ -2,7 +2,7 @@
 
 const signalMatcher: unknown = expect.any(AbortSignal);
 
-import type { JsonValue, WorkspacePanelContextV5 } from "@jmfederico/pi-web/plugin-api";
+import type { JsonValue, PluginLocalization, WorkspacePanelContextV5 } from "@jmfederico/pi-web/plugin-api";
 import { html, render, svg } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "./browser/pi-web-plugin.js";
@@ -16,6 +16,55 @@ afterEach(() => {
 });
 
 describe("standalone Automations browser plugin", () => {
+  it("follows regional changes while mounted and releases its subscription on disconnect", async () => {
+    let changed: (() => void | Promise<void>) | undefined;
+    let region = "initial";
+    const release = vi.fn();
+    const subscribe = vi.fn<PluginLocalization["subscribe"]>((listener) => { changed = listener; return release; });
+    const localization: PluginLocalization = {
+      preferences: { language: "en", formatLocale: "de-DE", timeZone: "America/New_York" }, language: "en", direction: "ltr", ready: Promise.resolve(),
+      message: (message, description) => ({ message, description }),
+      registerMessages: () => { throw new Error("unused"); }, registerCatalog: () => () => undefined, controller: () => ({}),
+      subscribe,
+      number: (value) => `${region}:${String(value)}`, date: () => `${region}:date`,
+      time: () => "unused", relativeTime: () => "unused", list: () => "unused",
+    };
+    const activation = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, localization, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal });
+    const panel = activation.contributions.workspacePanels?.[0];
+    if (!panel) throw new Error("Expected Automations panel");
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>().mockImplementation((operation) => Promise.resolve(operation === "manage" ? managementSuccess : successSnapshot([fixedDefinition({ trigger: { type: "once", at: "2026-01-01T00:00:00Z" } })])));
+    const requestRender = vi.fn();
+    const context = panelContext(backend, requestRender);
+    const container = document.createElement("div"); document.body.append(container);
+    try {
+      render(panel.render(context), container); await settle(); render(panel.render(context), container);
+      expect(container.querySelector(".schedule-summary")?.textContent).toContain("initial:date");
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      requestRender.mockClear();
+      region = "changed";
+      await changed?.();
+      expect(requestRender).toHaveBeenCalledOnce();
+      render(panel.render(context), container);
+      expect(container.querySelector(".schedule-summary")?.textContent).toContain("changed:date");
+      const edit = [...container.querySelectorAll("button")].find((button) => button.textContent === "Edit");
+      edit?.click(); render(panel.render(context), container);
+      const input = container.querySelector<HTMLInputElement>('input[type="datetime-local"]');
+      expect(input?.closest("label")?.textContent).toContain(`browser time zone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`);
+      // Round-trip the editor's displayed local value after a host-region change.
+      input?.dispatchEvent(new Event("input", { bubbles: true }));
+      render(panel.render(context), container);
+      container.querySelector<HTMLButtonElement>('.automation-editor button[type="submit"]')?.click();
+      await settle();
+      const savedPatch: unknown = expect.objectContaining({ trigger: { type: "once", at: "2026-01-01T00:00:00.000Z" } });
+      expect(backend).toHaveBeenCalledWith("manage", expect.objectContaining({ action: "update", patch: savedPatch }));
+    } finally { render(null, container); }
+    expect(release).toHaveBeenCalledOnce();
+    // Reconnection creates one new subscription, not a retained detached observer.
+    render(panel.render(context), container);
+    expect(subscribe).toHaveBeenCalledTimes(2);
+    render(null, container);
+    expect(release).toHaveBeenCalledTimes(2);
+  });
   it("renders session links, colored timeline blocks and all-history cost statistics", async () => {
     const activation = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal });
     const panel = activation.contributions.workspacePanels?.[0];

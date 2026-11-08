@@ -4,7 +4,7 @@ import { createAutomationsBrowserContributions } from "./automations-panel.js";
 const plugin = {
   apiVersion: 5,
   name: "Automations",
-  activate: ({ html, svg }) => ({ contributions: createAutomationsBrowserContributions(html, svg) }),
+  activate: ({ html, svg, localization }) => ({ contributions: createAutomationsBrowserContributions(html, svg, localization) }),
 } satisfies PiWebPlugin;
 
 export default plugin;

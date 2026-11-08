@@ -1,5 +1,6 @@
 import type {
   HtmlTemplateTag,
+  LocalizationReader,
   PluginContributionsV5,
   SvgTemplateTag,
   WorkspacePanelContextV5,
@@ -18,23 +19,23 @@ import type {
   AutomationRun,
   AutomationThinkingPolicy,
   AutomationTrigger,
-  AutomationUsageSnapshot,
 } from "./contracts.js";
 
-import { automationColor, costSummary, formatCost, runTimeline, sessionHref, TIMELINE_HEIGHT } from "./run-visualization.js";
+import { automationColor, costSummary, runTimeline, sessionHref, TIMELINE_HEIGHT } from "./run-visualization.js";
+import { AutomationFormatting } from "./automation-formatting.js";
 
 
 
 const AUTOMATIONS_PANEL_ID = "workspace.automations";
 const activityElementTag = "pi-web-automations-activity";
 
-export function createAutomationsBrowserContributions(html: HtmlTemplateTag, svg: SvgTemplateTag): PluginContributionsV5 {
+export function createAutomationsBrowserContributions(html: HtmlTemplateTag, svg: SvgTemplateTag, localization?: LocalizationReader): PluginContributionsV5 {
   const controller = new AutomationsController();
   defineActivityElement();
-  return { workspacePanels: [createPanel(html, svg, controller)] };
+  return { workspacePanels: [createPanel(html, svg, controller, new AutomationFormatting(localization))] };
 }
 
-function createPanel(html: HtmlTemplateTag, svg: SvgTemplateTag, controller: AutomationsController): WorkspacePanelContributionV5 {
+function createPanel(html: HtmlTemplateTag, svg: SvgTemplateTag, controller: AutomationsController, format: AutomationFormatting): WorkspacePanelContributionV5 {
   return {
     id: AUTOMATIONS_PANEL_ID,
     title: "Automations",
@@ -47,16 +48,16 @@ function createPanel(html: HtmlTemplateTag, svg: SvgTemplateTag, controller: Aut
       return active === 0 ? undefined : active;
     },
     onInvalidate: (context) => controller.invalidate(context),
-    render: (context) => renderPanel(html, controller, context),
+    render: (context) => renderPanel(html, controller, context, format),
   };
 }
 
-function renderPanel(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5) {
+function renderPanel(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, format: AutomationFormatting) {
   const state = controller.state(context);
   return html`
     <section class="automations-panel">
       <style .textContent=${styles}></style>
-      <pi-web-automations-activity .controller=${controller} .context=${context}></pi-web-automations-activity>
+      <pi-web-automations-activity .controller=${controller} .context=${context} .localization=${format.localization}></pi-web-automations-activity>
       <header class="automations-toolbar">
         <div><h2>Automations</h2><p>Machine-local schedules for ${context.workspace.label}</p></div>
         <div class="actions">
@@ -75,7 +76,7 @@ function renderPanel(html: HtmlTemplateTag, controller: AutomationsController, c
         <p>To retry skipped/failed/uncertain sessions, select this automation in Archived and use Archive sessions / retry. This rechecks host state from the start. No automatic retry after a lost reply.</p>
       </section>`}
       ${state.editor === undefined ? null : renderEditor(html, controller, context, state)}
-      ${renderDefinitions(html, controller, context, state)}
+      ${renderDefinitions(html, controller, context, state, format)}
     </section>
   `;
 }
@@ -130,7 +131,7 @@ function renderTriggerEditor(html: HtmlTemplateTag, controller: AutomationsContr
         <option value="manual">Manual only</option><option value="once">One time</option><option value="interval">Interval</option><option value="cron">Cron</option>
       </select>
     </label>
-    ${trigger.type === "once" ? html`<label>Run at<input required type="datetime-local" .value=${toLocalDateTime(trigger.at)} @input=${(event: Event) => { controller.updateEditor(context, { trigger: updatedOnceTrigger(inputValue(event), trigger) }); }}></label>` : null}
+    ${trigger.type === "once" ? html`<label>Run at (browser time zone: ${localTimeZone()})<input required type="datetime-local" .value=${toLocalDateTime(trigger.at)} @input=${(event: Event) => { controller.updateEditor(context, { trigger: updatedOnceTrigger(inputValue(event), trigger) }); }}></label>` : null}
     ${trigger.type === "interval" ? html`<label>Interval (minutes)<input required type="number" min="1" step="1" .value=${String(Math.round(trigger.intervalMs / 60_000))} @input=${(event: Event) => { controller.updateEditor(context, { trigger: { type: "interval", intervalMs: Math.round(Number(inputValue(event)) * 60_000) } }); }}></label>` : null}
     ${trigger.type === "cron" ? html`
       <label>Six-field cron<input required aria-describedby="automation-cron-help" .value=${trigger.expression} @input=${(event: Event) => { controller.updateEditor(context, { trigger: { ...trigger, expression: inputValue(event) } }); }}><small id="automation-cron-help">second minute hour day month weekday</small></label>
@@ -155,7 +156,7 @@ function renderModelEditor(html: HtmlTemplateTag, controller: AutomationsControl
   `;
 }
 
-function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState) {
+function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState, format: AutomationFormatting) {
   const definitions = state.snapshot?.definitions;
   if (definitions === undefined) return html`<p class="empty">${state.loading ? "Loading automations…" : "Automations unavailable."}</p>`;
   const archived = state.showArchived === true;
@@ -165,23 +166,23 @@ function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsControl
     <section class="automation-workbench" aria-label="Automation management">
       <nav class="automation-list" aria-label="Automations">
         <div class="view-switch" aria-label="Automation view">
-          <button type="button" aria-pressed=${!archived} @click=${() => { controller.showArchived(context, false); }}>Current · ${definitions.filter((definition) => definition.archivedAt === undefined).length}</button>
-          <button type="button" aria-pressed=${archived} @click=${() => { controller.showArchived(context, true); }}>Archived · ${definitions.filter((definition) => definition.archivedAt !== undefined).length}</button>
+          <button type="button" aria-pressed=${!archived} @click=${() => { controller.showArchived(context, false); }}>Current · ${format.number(definitions.filter((definition) => definition.archivedAt === undefined).length)}</button>
+          <button type="button" aria-pressed=${archived} @click=${() => { controller.showArchived(context, true); }}>Archived · ${format.number(definitions.filter((definition) => definition.archivedAt !== undefined).length)}</button>
         </div>
         ${visible.length === 0 ? html`<p class="empty">${archived ? "No archived automations." : "No current automations. Create a disabled draft, test it, then enable its schedule."}</p>` : visible.map((definition) => html`
           <button type="button" class="automation-list-item" aria-current=${state.workspaceActivity !== true && selected?.id === definition.id ? "true" : "false"} @click=${() => { controller.selectDefinition(context, definition.id); }}>
-            <strong>${definition.name}</strong><span class="list-state">${definition.archivedAt !== undefined ? "Archived" : definition.enabled ? "Enabled" : "Paused"} · ${formatTrigger(definition.trigger)}</span>
+            <strong>${definition.name}</strong><span class="list-state">${definition.archivedAt !== undefined ? "Archived" : definition.enabled ? "Enabled" : "Paused"} · ${format.trigger(definition.trigger)}</span>
           </button>`)}
         <button type="button" class="activity-link" aria-pressed=${state.workspaceActivity === true} @click=${() => { controller.showWorkspaceActivity(context); }}>Workspace activity</button>
       </nav>
       <div class="automation-detail">
-        ${state.workspaceActivity === true ? renderRuns(html, controller, context, state) : selected === undefined ? html`<p class="empty">${archived ? "Archived automations can be restored here. Restoring leaves scheduling paused." : "Select an automation to see its overview, runs, and configuration."}</p>` : renderDefinition(html, controller, context, state, selected)}
+        ${state.workspaceActivity === true ? renderRuns(html, controller, context, state, format) : selected === undefined ? html`<p class="empty">${archived ? "Archived automations can be restored here. Restoring leaves scheduling paused." : "Select an automation to see its overview, runs, and configuration."}</p>` : renderDefinition(html, controller, context, state, selected, format)}
       </div>
     </section>
   `;
 }
 
-function renderDefinition(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState, definition: AutomationDefinition) {
+function renderDefinition(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState, definition: AutomationDefinition, format: AutomationFormatting) {
   const tested = definition.testedRevision === definition.revision;
   const runs = (state.snapshot?.runs ?? []).filter((run) => run.automationId === definition.id);
   const latestSession = [...runs].filter((run) => run.sessionId !== undefined).sort((a, b) => b.queuedAt.localeCompare(a.queuedAt))[0];
@@ -215,28 +216,28 @@ function renderDefinition(html: HtmlTemplateTag, controller: AutomationsControll
         ${([ ["overview", "Overview"], ["runs", "Runs"], ["configuration", "Configuration"] ] as const).map(([id, label]) => html`<button type="button" data-detail-tab=${id} aria-pressed=${tab === id} @click=${() => { controller.showDetailTab(context, id); }}>${label}</button>`)}
       </nav>
       ${tab === "overview" ? html`
-        <section class="schedule-summary"><h4>Schedule</h4><p>${formatTrigger(definition.trigger)}</p><small>${archived ? `Archived ${formatDate(definition.archivedAt ?? "")}` : definition.nextRunAt === undefined ? "No scheduled run" : `Next run ${formatDate(definition.nextRunAt)}`} · Revision ${definition.revision}${tested ? " tested" : " needs test"}</small></section>
+        <section class="schedule-summary"><h4>Schedule</h4><p>${format.trigger(definition.trigger)}</p><small>${archived ? `Archived ${format.date(definition.archivedAt ?? "")}` : definition.nextRunAt === undefined ? "No scheduled run" : `Next run ${format.date(definition.nextRunAt)}`} · Revision ${definition.revision}${tested ? " tested" : " needs test"}</small></section>
         <section class="overview-metrics" aria-label="Run and cost summary">
-          <div><h4>Latest run</h4><strong>${latestRun?.status.replaceAll("_", " ") ?? "No runs yet"}</strong><small>${latestRun === undefined ? "Run a test to get started" : `${formatDate(latestRun.queuedAt)} · ${formatDuration(latestRun)}`}</small>${latestSession === undefined ? null : renderSessionLink(html, context, latestSession, "Open latest session")}</div>
-          <div><h4>Estimated total</h4><strong>${formatCost(costs.total)}</strong><small>${costs.priced} of ${costs.count} runs priced</small></div>
-          <div><h4>Average / priced run</h4><strong>${formatCost(costs.average)}</strong><small>${statistics === undefined ? "Recent loaded history" : "All retained history"}</small></div>
+          <div><h4>Latest run</h4><strong>${latestRun?.status.replaceAll("_", " ") ?? "No runs yet"}</strong><small>${latestRun === undefined ? "Run a test to get started" : `${format.date(latestRun.queuedAt)} · ${format.duration(latestRun)}`}</small>${latestSession === undefined ? null : renderSessionLink(html, context, latestSession, "Open latest session")}</div>
+          <div><h4>Estimated total</h4><strong>${format.cost(costs.total)}</strong><small>${format.number(costs.priced)} of ${format.number(costs.count)} runs priced</small></div>
+          <div><h4>Average / priced run</h4><strong>${format.cost(costs.average)}</strong><small>${statistics === undefined ? "Recent loaded history" : "All retained history"}</small></div>
         </section>
         <p class="usage-note">Estimated costs include partial usage.${statistics === undefined ? " Limited to loaded history." : ""}</p>
         <section class="recent-sessions"><header><h4>Recent runs</h4><button type="button" @click=${(event: Event) => { focusDetailControl(event, '[data-detail-tab="runs"]'); controller.showDetailTab(context, "runs"); }}>View run history</button></header>
-          ${runs.length === 0 ? html`<p class="empty">No runs yet.</p>` : [...runs].sort((a, b) => b.queuedAt.localeCompare(a.queuedAt)).slice(0, 5).map((run) => html`<div class="recent-run"><span><span class=${`run-status ${run.status}`}>${run.status.replaceAll("_", " ")}</span><small>${formatDate(run.queuedAt)} · ${formatDuration(run)}</small></span>${renderRunDetails(html, context, run)}${activeRun(run) ? html`<button type="button" ?disabled=${state.mutating || run.status === "cancelling"} @click=${() => { void controller.cancelRun(context, run); }}>Cancel</button>` : null}</div>`)}
-        </section>` : tab === "runs" ? renderRuns(html, controller, context, state, runs) : html`
+          ${runs.length === 0 ? html`<p class="empty">No runs yet.</p>` : [...runs].sort((a, b) => b.queuedAt.localeCompare(a.queuedAt)).slice(0, 5).map((run) => html`<div class="recent-run"><span><span class=${`run-status ${run.status}`}>${run.status.replaceAll("_", " ")}</span><small>${format.date(run.queuedAt)} · ${format.duration(run)}</small></span>${renderRunDetails(html, context, run)}${activeRun(run) ? html`<button type="button" ?disabled=${state.mutating || run.status === "cancelling"} @click=${() => { void controller.cancelRun(context, run); }}>Cancel</button>` : null}</div>`)}
+        </section>` : tab === "runs" ? renderRuns(html, controller, context, state, format, runs) : html`
         <section class="configuration"><h4>Execution settings</h4><dl><div><dt>Model</dt><dd>${formatModel(definition.model)}</dd></div><div><dt>Thinking</dt><dd>${formatThinking(definition.thinking)}</dd></div><div><dt>Timeout</dt><dd>${minutes(definition.timeoutMs)} minutes</dd></div><div><dt>Target</dt><dd>${definition.projectId} / ${definition.workspaceId}</dd></div><div><dt>Revision</dt><dd>${definition.revision}${tested ? " · tested" : " · needs test"}</dd></div></dl><h4>Prompt</h4><pre>${definition.prompt}</pre></section>`}
     </article>
   `;
 }
 
-function renderRuns(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState, runs = state.snapshot?.runs ?? []) {
+function renderRuns(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState, format: AutomationFormatting, runs = state.snapshot?.runs ?? []) {
   return html`
     <section class="runs"><h3>Recent runs</h3>
-      ${renderTimeline(html, context, runs)}
+      ${renderTimeline(html, context, runs, format)}
       ${runs.length === 0 ? html`<p class="empty">No runs yet.</p>` : html`
         <div class="table-scroll"><table><caption>Recent automation run history and usage</caption><thead><tr><th>Automation</th><th>Status</th><th>Queued / duration</th><th>Model / thinking</th><th>Usage</th><th>Details</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>
-          ${runs.map((run) => html`<tr><td><strong>${run.automationName}</strong><small>${run.source} · revision ${run.automationRevision}</small></td><td><span class=${`run-status ${run.status}`}>${run.status.replaceAll("_", " ")}</span></td><td>${formatDate(run.queuedAt)}<small>${formatDuration(run)}</small></td><td>${run.actualModel?.name ?? formatModel(run.configuredModel)}<small>${run.actualThinkingLevel ?? formatThinking(run.configuredThinking)}</small></td><td>${formatUsage(run.usage)}</td><td>${renderRunDetails(html, context, run)}</td><td>${activeRun(run) ? html`<button type="button" ?disabled=${state.mutating || run.status === "cancelling"} @click=${() => { void controller.cancelRun(context, run); }}>Cancel</button>` : null}</td></tr>`)}
+          ${runs.map((run) => html`<tr><td><strong>${run.automationName}</strong><small>${run.source} · revision ${run.automationRevision}</small></td><td><span class=${`run-status ${run.status}`}>${run.status.replaceAll("_", " ")}</span></td><td>${format.date(run.queuedAt)}<small>${format.duration(run)}</small></td><td>${run.actualModel?.name ?? formatModel(run.configuredModel)}<small>${run.actualThinkingLevel ?? formatThinking(run.configuredThinking)}</small></td><td>${format.usage(run.usage)}</td><td>${renderRunDetails(html, context, run)}</td><td>${activeRun(run) ? html`<button type="button" ?disabled=${state.mutating || run.status === "cancelling"} @click=${() => { void controller.cancelRun(context, run); }}>Cancel</button>` : null}</td></tr>`)}
         </tbody></table></div>`}
     </section>
   `;
@@ -246,20 +247,20 @@ function renderSessionLink(html: HtmlTemplateTag, context: WorkspacePanelContext
   return run.sessionId === undefined ? null : html`<a href=${sessionHref(context.machine.id, context.workspace.projectId, context.workspace.id, run.sessionId)}>${label}</a>`;
 }
 
-function renderTimeline(html: HtmlTemplateTag, context: WorkspacePanelContextV5, runs: AutomationRun[]) {
+function renderTimeline(html: HtmlTemplateTag, context: WorkspacePanelContextV5, runs: AutomationRun[], format: AutomationFormatting) {
   if (runs.length === 0) return null;
   const timeline = runTimeline(runs);
   if (timeline.blocks.length === 0) return null;
-  return html`<details class="run-timeline" open><summary>Run timeline · ${runs.length} recent runs</summary>
+  return html`<details class="run-timeline" open><summary>Run timeline · ${format.number(runs.length)} recent runs</summary>
     <div class="timeline-scroll" tabindex="0" role="region" aria-label="Automation run timeline; time flows from top to bottom">
       <div class="timeline-grid" style=${`grid-template-columns:120px ${timeline.lanes.map((lane) => `minmax(${String(Math.max(140, lane.trackCount * 12))}px,1fr)`).join(" ")};--timeline-height:${String(TIMELINE_HEIGHT)}px`}>
         <div class="timeline-heading timeline-time-heading">Time ↓</div>
         ${timeline.lanes.map((lane) => html`<div class="timeline-heading"><i style=${`background:${automationColor(lane.automationId)}`}></i><strong>${lane.name}</strong></div>`)}
-        <div class="timeline-axis">${timeline.ticks.map((tick) => html`<span class="timeline-tick" style=${`top:${String(tick.top)}%`}>${formatDate(new Date(tick.time).toISOString())}</span>`)}</div>
+        <div class="timeline-axis">${timeline.ticks.map((tick) => html`<span class="timeline-tick" style=${`top:${String(tick.top)}%`}>${format.date(new Date(tick.time).toISOString())}</span>`)}</div>
         ${timeline.lanes.map((lane) => html`<div class="timeline-lane" role="group" aria-label=${lane.name}>
           ${timeline.ticks.map((tick) => html`<div class="timeline-gridline" style=${`top:${String(tick.top)}%`} aria-hidden="true"></div>`)}
           ${lane.blocks.map(({ run, top, height, track }) => {
-            const label = `${run.automationName} · ${run.status.replaceAll("_", " ")} · ${formatDate(run.startedAt ?? run.queuedAt)} · ${formatDuration(run)}`;
+            const label = `${run.automationName} · ${run.status.replaceAll("_", " ")} · ${format.date(run.startedAt ?? run.queuedAt)} · ${format.duration(run)}`;
             const style = `top:${String(top)}%;height:${String(height)}%;left:calc(${String(100 * track / lane.trackCount)}% + 2px);width:calc(${String(100 / lane.trackCount)}% - 4px);background:${automationColor(run.automationId)}`;
             return run.sessionId === undefined ? html`<span class="timeline-block" style=${style} tabindex="0" title=${label} aria-label=${label}></span>` : html`<a class="timeline-block" style=${style} href=${sessionHref(context.machine.id, context.workspace.projectId, context.workspace.id, run.sessionId)} title=${label} aria-label=${label}></a>`;
           })}
@@ -285,10 +286,6 @@ function focusDetailControl(event: Event, selector: string): void {
 
 function activeRun(run: AutomationRun): boolean { return ["queued", "starting", "running", "cancelling"].includes(run.status); }
 function minutes(ms: number): number { return Math.max(1, Math.round(ms / 60_000)); }
-function formatDate(value: string): string { const date = new Date(value); return Number.isNaN(date.getTime()) ? value : date.toLocaleString(); }
-function formatDuration(run: AutomationRun): string { if (run.startedAt === undefined) return "not started"; const end = run.completedAt === undefined ? Date.now() : new Date(run.completedAt).getTime(); const seconds = Math.max(0, Math.round((end - new Date(run.startedAt).getTime()) / 1000)); return seconds < 60 ? `${String(seconds)}s` : `${String(Math.floor(seconds / 60))}m ${String(seconds % 60)}s`; }
-function formatUsage(usage: AutomationUsageSnapshot | undefined): string { if (usage === undefined) return "—"; const cost = usage.estimatedCostMicros === undefined ? "" : ` · $${(usage.estimatedCostMicros / 1_000_000).toFixed(4)}`; return `${usage.tokens.total.toLocaleString()} tokens${cost} (${usage.quality}${usage.scope === "assistant_messages" ? ", assistant messages; estimated cost" : ""})`; }
-function formatTrigger(trigger: AutomationTrigger): string { if (trigger.type === "manual") return "Manual only"; if (trigger.type === "once") return `Once at ${formatDate(trigger.at)}`; if (trigger.type === "interval") return `Every ${String(minutes(trigger.intervalMs))} minutes`; return `${trigger.expression} (${trigger.timeZone})`; }
 function formatModel(model: AutomationModelPolicy): string { return model.mode === "default" ? "Machine default" : (model.name ?? `${model.provider}/${model.id}`); }
 function formatThinking(thinking: AutomationThinkingPolicy): string { return thinking.mode === "default" ? "Model default" : thinking.level; }
 function thinkingValue(thinking: AutomationThinkingPolicy): string { return thinking.mode === "default" ? "default" : `fixed:${thinking.level}`; }
@@ -306,16 +303,41 @@ function inputValue(event: Event): string {
 class AutomationsActivityElement extends HTMLElement {
   private currentController?: AutomationsController;
   private currentContext?: WorkspacePanelContextV5;
+  private currentLocalization: LocalizationReader | undefined;
+  private unsubscribe: (() => void) | undefined;
+  set localization(value: LocalizationReader | undefined) {
+    if (value === this.currentLocalization) return;
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.currentLocalization = value;
+    this.subscribe();
+  }
+  private subscribe(): void {
+    if (this.isConnected && this.unsubscribe === undefined) {
+      this.unsubscribe = this.currentLocalization?.subscribe(() => { this.currentContext?.host.requestRender(); });
+    }
+  }
   private readonly onVisibility = (): void => { if (this.currentController !== undefined && this.currentContext !== undefined) this.currentController.visibilityChanged(this.currentContext, document.visibilityState !== "hidden"); };
   set controller(value: AutomationsController) { this.currentController = value; this.tryConnect(); }
   set context(value: WorkspacePanelContextV5) { this.currentContext = value; this.tryConnect(); }
-  connectedCallback(): void { document.addEventListener("visibilitychange", this.onVisibility); this.tryConnect(); }
-  disconnectedCallback(): void { document.removeEventListener("visibilitychange", this.onVisibility); if (this.currentController !== undefined && this.currentContext !== undefined) this.currentController.disconnect(this.currentContext); }
+  connectedCallback(): void { document.addEventListener("visibilitychange", this.onVisibility); this.subscribe(); this.tryConnect(); }
+  disconnectedCallback(): void { this.unsubscribe?.(); this.unsubscribe = undefined; document.removeEventListener("visibilitychange", this.onVisibility); if (this.currentController !== undefined && this.currentContext !== undefined) this.currentController.disconnect(this.currentContext); }
   private tryConnect(): void { if (this.isConnected && this.currentController !== undefined && this.currentContext !== undefined) this.currentController.connect(this.currentContext, document.visibilityState !== "hidden"); }
 }
 function defineActivityElement(): void { if (customElements.get(activityElementTag) === undefined) customElements.define(activityElementTag, AutomationsActivityElement); }
 
+// Private panel aliases map every local colour to the host's current palette.
 const styles = `
+.automations-panel{
+  --color-text:var(--pi-text);
+  --color-text-muted:var(--pi-muted);
+  --color-border:var(--pi-border);
+  --color-bg:var(--pi-bg);
+  --color-bg-secondary:var(--pi-surface);
+  --color-link:var(--pi-accent);
+  --color-danger:var(--pi-danger);
+  --color-success:var(--pi-success);
+}
 .automations-panel a{color:var(--color-link,#79b8ff)}.run-timeline{border:1px solid var(--color-border);border-radius:8px;padding:12px;margin-bottom:14px}.timeline-scroll{overflow-x:auto;padding:4px 3px 8px;margin:10px 0}.timeline-grid{display:grid;grid-template-rows:auto var(--timeline-height)}.timeline-heading{display:flex;align-items:center;gap:6px;padding:8px;min-width:0;font-size:12px;border-bottom:1px solid var(--color-border)}.timeline-heading strong{overflow-wrap:anywhere}.timeline-heading i{flex:none;width:10px;height:10px;border-radius:2px}.timeline-time-heading{color:var(--color-text-muted)}.timeline-axis{position:relative;height:var(--timeline-height);font-size:11px;color:var(--color-text-muted)}.timeline-tick{position:absolute;left:0;right:8px;transform:translateY(-50%);overflow-wrap:anywhere}.timeline-tick:first-child{transform:none}.timeline-tick:last-child{transform:translateY(-100%)}.timeline-lane{position:relative;height:var(--timeline-height);border-left:1px solid var(--color-border)}.timeline-gridline{position:absolute;left:0;right:0;border-top:1px solid var(--color-border);pointer-events:none}.timeline-gridline:last-of-type{transform:translateY(-1px)}.timeline-block{position:absolute;border-radius:3px;box-sizing:border-box;opacity:.85}.timeline-block:hover,.timeline-block:focus-visible{opacity:1;outline:2px solid var(--color-text);outline-offset:1px;z-index:1}
 
 .automations-panel{padding:16px;display:grid;gap:18px;color:var(--color-text)}
@@ -338,7 +360,7 @@ const styles = `
 .runs h3{margin-bottom:9px}.table-scroll{overflow:auto}.automations-panel table{width:100%;border-collapse:collapse;font-size:12px}.automations-panel caption{text-align:left;color:var(--color-text-muted);padding-bottom:6px}.automations-panel :is(th,td){text-align:left;vertical-align:top;padding:8px;border-bottom:1px solid var(--color-border)}.automations-panel td small{display:block;margin-top:3px}
 .automations-panel .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(max-width:700px){.automations-toolbar{align-items:flex-start;flex-direction:column}.automations-panel dl{grid-template-columns:1fr}}
-.automations-panel{font-size:14px;gap:20px;min-width:0}.automations-toolbar>div:first-child{display:block}.automations-toolbar h2{font-size:22px;font-weight:650;letter-spacing:-.025em}.automations-toolbar p{margin-top:4px}.automation-workbench{display:grid;grid-template-columns:minmax(200px,260px) minmax(0,1fr);border:1px solid var(--color-border);border-radius:10px;overflow:hidden;min-height:420px}.automation-list{border-right:1px solid var(--color-border);padding:12px;display:flex;flex-direction:column;gap:6px;background:var(--color-bg-secondary);min-width:0}.view-switch{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}.view-switch button{font-size:12px;padding:6px 8px}.view-switch button[aria-pressed=true],.detail-tabs button[aria-pressed=true]{color:var(--color-link,#79b8ff);border-color:var(--color-link,#79b8ff)}.automation-list-item{display:block;text-align:left;padding:12px;border:1px solid transparent;background:transparent;overflow-wrap:anywhere}.automation-list-item strong{display:block;font-size:13px;font-weight:600}.automation-list-item .list-state{display:block;color:var(--color-text-muted);font-size:11px;margin-top:5px}.automation-list-item[aria-current=true]{background:var(--color-bg);border-color:var(--color-border);box-shadow:inset 3px 0 var(--color-link,#79b8ff)}.activity-link{margin-top:14px;text-align:left;font-size:12px}.automation-detail{min-width:0;padding:22px}.automation-detail>.definition-card{border:0;border-radius:0;padding:0;background:transparent;gap:22px}.definition-card h3{font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.025em;overflow-wrap:anywhere}.definition-card header p{font-size:13px;line-height:1.6;max-width:65ch;margin-top:6px}.definition-actions{gap:6px}.automations-panel button.primary{background:var(--color-link,#79b8ff);color:var(--color-bg,#101318);border-color:var(--color-link,#79b8ff);font-weight:600}.detail-tabs{display:flex;gap:6px;border-bottom:1px solid var(--color-border);padding-bottom:10px;flex-wrap:wrap}.detail-tabs button{font-size:12px;background:transparent}.schedule-summary h4,.overview-metrics h4{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--color-text-muted);font-weight:500}.schedule-summary p{font-size:16px;margin:6px 0}.overview-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;border-block:1px solid var(--color-border);padding:18px 0}.overview-metrics>div{display:grid;align-content:start;gap:7px;min-width:0}.overview-metrics strong{font-size:18px;font-weight:600;overflow-wrap:anywhere}.overview-metrics small,.overview-metrics a{font-size:11px}.usage-note{font-size:11px;color:var(--color-text-muted);margin-top:-14px}.recent-sessions{display:grid;gap:10px}.recent-sessions h4,.configuration h4{font-size:14px;font-weight:600}.recent-run{display:flex;align-items:start;gap:12px;justify-content:space-between;border-bottom:1px solid var(--color-border);padding:10px 0;font-size:12px;overflow-wrap:anywhere}.recent-run small{display:block;margin-top:6px}.configuration{display:grid;gap:18px}.configuration pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6;border:1px solid var(--color-border);border-radius:6px;padding:14px;max-height:420px;overflow:auto;margin:0}.lifecycle-confirmation{border:1px solid var(--color-border);border-radius:8px;padding:16px;display:grid;gap:12px}.lifecycle-confirmation p{font-size:13px;line-height:1.6}.session-retention{color:var(--color-text-muted)}.automations-panel button:focus-visible,.automations-panel a:focus-visible{outline:2px solid var(--color-link,#79b8ff);outline-offset:3px}.automation-detail>.empty{padding:12px}.automation-list>.empty{padding:12px;line-height:1.6}@media(max-width:850px){.automation-workbench{grid-template-columns:minmax(170px,210px) minmax(0,1fr)}.automation-detail{padding:16px}.overview-metrics{grid-template-columns:1fr;gap:16px}.overview-metrics strong{font-size:16px}}@media(max-width:600px){.automation-workbench{grid-template-columns:minmax(0,1fr)}.automation-list{border-right:0;border-bottom:1px solid var(--color-border);max-height:280px;overflow:auto}.automation-detail{padding:16px}.definition-card h3{font-size:20px}.recent-run{flex-wrap:wrap}}
+.automations-panel{font-size:14px;gap:20px;min-width:0}.automations-toolbar>div:first-child{display:block}.automations-toolbar h2{font-size:22px;font-weight:650;letter-spacing:-.025em}.automations-toolbar p{margin-top:4px}.automation-workbench{display:grid;grid-template-columns:minmax(200px,260px) minmax(0,1fr);border:1px solid var(--color-border);border-radius:10px;overflow:hidden;min-height:420px}.automation-list{border-right:1px solid var(--color-border);padding:12px;display:flex;flex-direction:column;gap:6px;background:var(--color-bg-secondary);min-width:0}.view-switch{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}.view-switch button{font-size:12px;padding:6px 8px}.view-switch button[aria-pressed=true],.detail-tabs button[aria-pressed=true]{color:var(--color-link,#79b8ff);border-color:var(--color-link,#79b8ff)}.automation-list-item{display:block;text-align:left;padding:12px;border:1px solid transparent;background:transparent;overflow-wrap:anywhere}.automation-list-item strong{display:block;font-size:13px;font-weight:600}.automation-list-item .list-state{display:block;color:var(--color-text-muted);font-size:11px;margin-top:5px}.automation-list-item[aria-current=true]{background:var(--color-bg);border-color:var(--color-border);box-shadow:inset 3px 0 var(--color-link,#79b8ff)}.activity-link{margin-top:14px;text-align:left;font-size:12px}.automation-detail{min-width:0;padding:22px}.automation-detail>.definition-card{border:0;border-radius:0;padding:0;background:transparent;gap:22px}.definition-card h3{font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.025em;overflow-wrap:anywhere}.definition-card header p{font-size:13px;line-height:1.6;max-width:65ch;margin-top:6px}.definition-actions{gap:6px}.automations-panel button.primary{background:var(--pi-surface);color:var(--pi-text);border-color:var(--pi-accent);font-weight:600}.detail-tabs{display:flex;gap:6px;border-bottom:1px solid var(--color-border);padding-bottom:10px;flex-wrap:wrap}.detail-tabs button{font-size:12px;background:transparent}.schedule-summary h4,.overview-metrics h4{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--color-text-muted);font-weight:500}.schedule-summary p{font-size:16px;margin:6px 0}.overview-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;border-block:1px solid var(--color-border);padding:18px 0}.overview-metrics>div{display:grid;align-content:start;gap:7px;min-width:0}.overview-metrics strong{font-size:18px;font-weight:600;overflow-wrap:anywhere}.overview-metrics small,.overview-metrics a{font-size:11px}.usage-note{font-size:11px;color:var(--color-text-muted);margin-top:-14px}.recent-sessions{display:grid;gap:10px}.recent-sessions h4,.configuration h4{font-size:14px;font-weight:600}.recent-run{display:flex;align-items:start;gap:12px;justify-content:space-between;border-bottom:1px solid var(--color-border);padding:10px 0;font-size:12px;overflow-wrap:anywhere}.recent-run small{display:block;margin-top:6px}.configuration{display:grid;gap:18px}.configuration pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6;border:1px solid var(--color-border);border-radius:6px;padding:14px;max-height:420px;overflow:auto;margin:0}.lifecycle-confirmation{border:1px solid var(--color-border);border-radius:8px;padding:16px;display:grid;gap:12px}.lifecycle-confirmation p{font-size:13px;line-height:1.6}.session-retention{color:var(--color-text-muted)}.automations-panel button:focus-visible,.automations-panel a:focus-visible{outline:2px solid var(--color-link,#79b8ff);outline-offset:3px}.automation-detail>.empty{padding:12px}.automation-list>.empty{padding:12px;line-height:1.6}@media(max-width:850px){.automation-workbench{grid-template-columns:minmax(170px,210px) minmax(0,1fr)}.automation-detail{padding:16px}.overview-metrics{grid-template-columns:1fr;gap:16px}.overview-metrics strong{font-size:16px}}@media(max-width:600px){.automation-workbench{grid-template-columns:minmax(0,1fr)}.automation-list{border-right:0;border-bottom:1px solid var(--color-border);max-height:280px;overflow:auto}.automation-detail{padding:16px}.definition-card h3{font-size:20px}.recent-run{flex-wrap:wrap}}
 `;
 
 export { hasActiveRuns };
