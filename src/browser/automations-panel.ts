@@ -53,7 +53,7 @@ function createPanel(html: HtmlTemplateTag, svg: SvgTemplateTag, controller: Aut
 }
 
 function renderPanel(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, format: AutomationFormatting) {
-  const state = controller.state(context);
+  const state = controller.panelState(context);
   return html`
     <section class="automations-panel">
       <style .textContent=${styles}></style>
@@ -162,6 +162,8 @@ function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsControl
   const archived = state.showArchived === true;
   const visible = definitions.filter((definition) => (definition.archivedAt !== undefined) === archived);
   const selected = visible.find((definition) => definition.id === state.selectedId);
+  const emptyDetail = state.linkedId !== undefined ? "Linked automation unavailable in this workspace. Select an automation from the list."
+    : archived ? "Archived automations can be restored here. Restoring leaves scheduling paused." : "Select an automation to see its overview, runs, and configuration.";
   return html`
     <section class="automation-workbench" aria-label="Automation management">
       <nav class="automation-list" aria-label="Automations">
@@ -176,7 +178,7 @@ function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsControl
         <button type="button" class="activity-link" aria-pressed=${state.workspaceActivity === true} @click=${() => { controller.showWorkspaceActivity(context); }}>Workspace activity</button>
       </nav>
       <div class="automation-detail">
-        ${state.workspaceActivity === true ? renderRuns(html, controller, context, state, format) : selected === undefined ? html`<p class="empty">${archived ? "Archived automations can be restored here. Restoring leaves scheduling paused." : "Select an automation to see its overview, runs, and configuration."}</p>` : renderDefinition(html, controller, context, state, selected, format)}
+        ${state.workspaceActivity === true ? renderRuns(html, controller, context, state, format) : selected === undefined ? html`<p class="empty" role="status">${emptyDetail}</p>` : renderDefinition(html, controller, context, state, selected, format)}
       </div>
     </section>
   `;

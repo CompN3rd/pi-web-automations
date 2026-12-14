@@ -4,6 +4,16 @@ Durable, machine-local scheduled Pi jobs with a workspace panel, SQLite history,
 
 **Cooperative scheduler, built on upstream's user-owned session contract.** The current checkout requires Node.js **22.19+**, PI WEB **`^1.202611.0`** (browser and server API v5), and Pi coding agent **`^1.4.0`**. Older hosts and Pi 0.x/2.x are unsupported.
 
+## 0.5.0: share an automation view
+
+On PI WEB hosts with `navigation.patch` (including 1.202612.4), select an automation and open **Runs** or **Configuration**, then copy the browser address. Reload, Back and Forward restore panel selections, including **Archived** and **Workspace activity**. Selecting a specific automation links its ID; switching lists alone opens the list’s default selection. A linked automation follows moves between Current and Archived. If it’s missing from the workspace, the panel shows an unavailable message instead of opening a different automation.
+
+The panel adds only the automation ID, list and tab to the host’s scoped URL state, never prompts, editor contents, confirmations or commands. Links don’t grant access or run anything. Older hosts retain in-memory navigation. No database or backend changes are required.
+
+### Local browser review
+
+With Playwright available locally or via `NODE_PATH` and Chromium installed (optional `CHROMIUM_PATH` override), run `npm run build && node scripts/browser-review.mjs [output-directory]`. The default output is `node_modules/.browser-review`. The script renders the built panel in Chromium at 1280 and 390 CSS pixels, checks deep links, reload, Back/Forward, activity, archived selection and missing-ID recovery, and saves Overview and Configuration screenshots. It intercepts requests locally and uses synthetic snapshots, theme tokens and a mock navigation adapter backed by browser history. This does not exercise PI WEB routing, permissions or a running daemon.
+
 ## Updated in 0.4.0: optional session archiving
 
 **Archive** offers an unchecked **Also archive this automation’s sessions** checkbox. By default sessions are unchanged. Opting in archives the automation first, then automatically processes **all exact recorded sessions in bounded batches**, using the public host `session-lifecycle@1` capability. All retained runs and attempts are included, not just loaded history. Descendants and unrelated sessions are excluded; sessions observed as pinned or busy are skipped, pins stay unchanged, and missing/inaccessible identities are reported. Pin eligibility is snapshot-based: a concurrent pin after the check cannot atomically prevent this explicit archive operation. Sessions remain saved—not deleted. **Restore paused** never restores sessions. Definition deletion still retains sessions; permanent session deletion is outside this plugin’s scope.
@@ -47,11 +57,11 @@ Version `0.1.1` fixed the packaging by bundling the public host capability helpe
 ## Try it safely
 
 1. Use Node.js 22.19+ and a compatible PI WEB installation.
-2. In the target machine's **Settings → Pi packages**, install the npm package `@compn3rd/pi-web-automations` (use `@compn3rd/pi-web-automations@0.4.1` to pin this release). Install it as a **Pi package**, so both the PI WEB entries and `dist/companion.js` are discovered. Trust/enable its Pi extension and enable the `automations` PI WEB plugin. A plugin-only symlink is insufficient for companion discovery.
+2. In the target machine's **Settings → Pi packages**, install the npm package `@compn3rd/pi-web-automations` (use `@compn3rd/pi-web-automations@0.5.0` to pin this release). Install it as a **Pi package**, so both the PI WEB entries and `dist/companion.js` are discovered. Trust/enable its Pi extension and enable the `automations` PI WEB plugin. A plugin-only symlink is insufficient for companion discovery.
 3. When safe, restart the target session daemon and reload the browser. Do not restart a daemon hosting work you need to keep running.
 4. Open **Automations**, save a disabled draft, use **Run now / test**, then enable that tested revision's schedule.
 
-For source development, run `npm ci && npm run verify` in a checkout, then install the built directory as a local Pi package instead of the npm package. See the [0.4.1 release notes](docs/releases/0.4.1.md) for current compatibility, theme/region fixes, and update guidance, the [0.1.1 release notes](docs/releases/0.1.1.md) for the retained packaging fix, and the [0.1.0 release notes](docs/releases/0.1.0.md) for initial features and operating limitations.
+For source development, run `npm ci && npm run verify` in a checkout, then install the built directory as a local Pi package instead of the npm package. See the [0.5.0 release notes](docs/releases/0.5.0.md) for navigation and the [0.4.1 release notes](docs/releases/0.4.1.md) for current compatibility, theme/region fixes, and update guidance, the [0.1.1 release notes](docs/releases/0.1.1.md) for the retained packaging fix, and the [0.1.0 release notes](docs/releases/0.1.0.md) for initial features and operating limitations.
 
 Fixed provider/model IDs are entered manually and validated by the companion at test/run. No silent fallback is used. Sessions are visible, user-owned conversations—not exclusively leased background runtimes. Unconfirmed execution blocks the definition, including after edits and restarts; inspect Sessions before creating a replacement.
 

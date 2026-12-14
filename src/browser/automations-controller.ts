@@ -57,6 +57,8 @@ export interface AutomationPanelState {
   notice: string | undefined;
   editor?: AutomationEditor;
   selectedId?: string;
+  routeKey?: string;
+  linkedId?: string;
   showArchived?: boolean;
   detailTab?: "overview" | "runs" | "configuration";
   workspaceActivity?: boolean;
@@ -69,6 +71,20 @@ export interface AutomationPanelState {
   retained: boolean;
   requestSequence: number;
   request: Promise<void> | undefined;
+}
+
+// Optional in newer v5 hosts; keep compiling against the original v5 declarations.
+type PanelNavigation = NonNullable<WorkspacePanelContextV5["navigation"]> & {
+  patch?(values: Readonly<Record<string, string | null>>): void;
+};
+
+function navigate(context: WorkspacePanelContextV5, archived: boolean, id: string | undefined, tab: string): boolean {
+  const navigation: PanelNavigation | undefined = context.navigation;
+  if (!navigation?.patch) return false;
+  // The host validates the workspace and query snapshot. Let its next render apply
+  // the route; never fall back to a local selection after a stale write is refused.
+  navigation.patch({ automation: id ?? null, view: archived ? "archived" : null, tab: tab === "overview" ? null : tab });
+  return true;
 }
 
 const browserTimers: TimerApi = {
@@ -86,6 +102,30 @@ export class AutomationsController {
 
   state(context: WorkspacePanelContextV5): AutomationPanelState {
     return this.stateFor(context);
+  }
+
+  // Only the rendered panel owns navigation, not badge reads or async callbacks.
+  panelState(context: WorkspacePanelContextV5): AutomationPanelState {
+    const state = this.stateFor(context);
+    const navigation: PanelNavigation | undefined = context.navigation;
+    if (!navigation?.patch) return state;
+    const { automation, view, tab } = navigation.query;
+    const key = JSON.stringify([automation, view, tab]);
+    if (key !== state.routeKey) {
+      state.routeKey = key;
+      delete state.confirmation;
+      delete state.selectedId;
+      delete state.linkedId;
+      state.showArchived = view === "archived";
+      state.workspaceActivity = tab === "activity";
+      state.detailTab = tab === "configuration" || tab === "runs" ? tab : "overview";
+      if (!state.workspaceActivity && automation !== undefined) {
+        // Repeated or empty IDs must not select an arbitrary definition.
+        state.linkedId = typeof automation === "string" ? automation : "";
+      }
+      this.reconcileSelection(state);
+    }
+    return state;
   }
 
   connect(context: WorkspacePanelContextV5, visible = true): void {
@@ -246,6 +286,7 @@ export class AutomationsController {
 
   selectDefinition(context: WorkspacePanelContextV5, id: string): void {
     const state = this.stateFor(context);
+    if (navigate(context, state.showArchived === true, id, state.detailTab ?? "overview")) return;
     state.selectedId = id;
     state.workspaceActivity = false;
     delete state.confirmation;
@@ -254,6 +295,7 @@ export class AutomationsController {
 
   showArchived(context: WorkspacePanelContextV5, archived: boolean): void {
     const state = this.stateFor(context);
+    if (navigate(context, archived, undefined, "overview")) return;
     state.showArchived = archived;
     state.workspaceActivity = false;
     delete state.selectedId;
@@ -264,12 +306,14 @@ export class AutomationsController {
 
   showDetailTab(context: WorkspacePanelContextV5, tab: "overview" | "runs" | "configuration"): void {
     const state = this.stateFor(context);
+    if (navigate(context, state.showArchived === true, state.selectedId, tab)) return;
     state.detailTab = tab;
     this.render(state);
   }
 
   showWorkspaceActivity(context: WorkspacePanelContextV5): void {
     const state = this.stateFor(context);
+    if (navigate(context, state.showArchived === true, undefined, "activity")) return;
     state.workspaceActivity = true;
     delete state.confirmation;
     this.render(state);
@@ -371,8 +415,10 @@ export class AutomationsController {
         const unconfirmedBatch = state.sessionArchive?.unconfirmedBatch;
         state.sessionArchive = { automationId: definition.id, expectedRevision: revision, summary: { ...summary, results: [...aggregate.values()] },
           ...(!summary.traversalComplete && unconfirmedBatch !== undefined ? { unconfirmedBatch } : {}) };
-        state.showArchived = true;
-        state.selectedId = definition.id;
+        if (state.routeKey === undefined) {
+          state.showArchived = true;
+          state.selectedId = definition.id;
+        }
         state.notice = summary.traversalComplete ? "Automation archived and schedule paused. Session traversal finished; review aggregate outcomes below." : "Archiving recorded sessions automatically…";
         this.render(state);
         if (summary.traversalComplete) break;
@@ -490,6 +536,17 @@ export class AutomationsController {
   }
 
   private reconcileSelection(state: AutomationPanelState): void {
+    if (state.linkedId !== undefined) {
+      const linked = state.snapshot?.definitions.find((item) => item.id === state.linkedId);
+      if (linked) {
+        state.showArchived = linked.archivedAt !== undefined;
+        state.selectedId = linked.id;
+      } else {
+        delete state.selectedId;
+        delete state.confirmation;
+      }
+      return;
+    }
     const visible = state.snapshot?.definitions.filter((definition) => (definition.archivedAt !== undefined) === (state.showArchived === true)) ?? [];
     if (visible.some((definition) => definition.id === state.selectedId)) return;
     const first = visible[0];

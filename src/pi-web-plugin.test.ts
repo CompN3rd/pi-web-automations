@@ -428,6 +428,48 @@ describe("standalone Automations browser plugin", () => {
       expect(selected?.[0]?.value).toBe("fixed:high");
     } finally { render(null, container); }
   });
+  it("restores scoped links and history without replaying actions or selecting a substitute", async () => {
+    const panel = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal }).contributions.workspacePanels?.[0];
+    if (!panel) throw new Error("Expected Automations panel");
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>().mockResolvedValue(successSnapshot([
+      fixedDefinition(), fixedDefinition({ id: "old", name: "Old job", archivedAt: "2026-01-02T00:00:00Z" }),
+    ]));
+    const context = panelContext(backend);
+    const container = document.createElement("div"); document.body.append(container);
+    const patch = vi.fn();
+    const set = vi.fn();
+    function visit(query: Record<string, string | string[]>) {
+      const navigation = { version: 1 as const, contributionId: "automations.workspace.automations", query, patch, set };
+      if (panel) render(panel.render({ ...context, navigation }), container);
+    }
+    const link = { automation: "old", tab: "configuration" };
+    try {
+      visit(link); await settle(); visit(link);
+      expect(container.querySelector(".definition-card h3")?.textContent).toContain("Old job");
+      expect(container.querySelector(".configuration pre")?.textContent).toBe("Review");
+      expect(patch).not.toHaveBeenCalled();
+      container.querySelector<HTMLButtonElement>('[data-lifecycle-action="delete"]')?.click(); visit(link);
+      expect(container.querySelector(".lifecycle-confirmation")).not.toBeNull();
+      container.querySelector<HTMLButtonElement>(".activity-link")?.click();
+      expect(patch).toHaveBeenCalledExactlyOnceWith({ automation: null, view: "archived", tab: "activity" });
+      visit({ view: "archived", tab: "activity" });
+      expect(container.textContent).toContain("Recent runs");
+      visit(link);
+      expect(container.querySelector(".lifecycle-confirmation")).toBeNull();
+      expect(container.querySelector(".configuration pre")?.textContent).toBe("Review");
+      for (const automation of ["gone", ["created", "old"]]) {
+        visit({ automation });
+        expect(container.textContent).toContain("Linked automation unavailable");
+        expect(container.querySelector(".definition-actions")).toBeNull();
+      }
+      visit({});
+      expect(container.querySelector(".definition-card h3")?.textContent).toContain("Fixed job");
+      container.querySelector<HTMLButtonElement>(".automation-list-item")?.click();
+      expect(patch).toHaveBeenLastCalledWith({ automation: "created", view: null, tab: null });
+      expect(set).not.toHaveBeenCalled();
+      expect(backend).toHaveBeenCalledExactlyOnceWith("snapshot", { contractVersion: 1, limit: 200 });
+    } finally { render(null, container); }
+  });
   it("shows its workspace panel only with a paired backend and requests host renders", async () => {
     const contributions = (plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal })).contributions;
     const panel = contributions.workspacePanels?.[0];
