@@ -9,6 +9,7 @@ import type {
 import {
   AutomationsController,
   availableThinkingLevels,
+  visibleDefinitions,
   hasActiveRuns,
   type AutomationEditor,
   type AutomationPanelState,
@@ -23,6 +24,7 @@ import type {
 
 import { automationColor, costSummary, runTimeline, sessionHref, TIMELINE_HEIGHT } from "./run-visualization.js";
 import { AutomationFormatting } from "./automation-formatting.js";
+import { automationStatus, triggerBadge, triggerSummary, watchOverview, watchSettings } from "./trigger-display.js";
 
 
 
@@ -59,7 +61,7 @@ function renderPanel(html: HtmlTemplateTag, controller: AutomationsController, c
       <style .textContent=${styles}></style>
       <pi-web-automations-activity .controller=${controller} .context=${context} .localization=${format.localization}></pi-web-automations-activity>
       <header class="automations-toolbar">
-        <div><h2>Automations</h2><p>Machine-local schedules for ${context.workspace.label}</p></div>
+        <div><h2>Automations</h2><p>Schedules and watches for ${context.workspace.label}</p></div>
         <div class="actions">
           <button type="button" ?disabled=${state.loading || state.mutating} @click=${() => { void controller.refresh(context); }}>Refresh</button>
           <button type="button" ?disabled=${state.mutating} @click=${() => { controller.beginCreate(context); }}>New automation</button>
@@ -90,7 +92,7 @@ function renderEditor(html: HtmlTemplateTag, controller: AutomationsController, 
   // selected attributes also establish the saved policy's initial selection.
   return html`
     <form class="automation-editor" @submit=${(event: SubmitEvent) => { event.preventDefault(); void controller.saveEditor(context); }}>
-      <header><h3>${editor.automationId === undefined ? "Create automation" : "Edit automation"}</h3><span>Saved definition changes require another successful test run.</span></header>
+      <header><h3>${editor.automationId === undefined ? "Create automation" : "Edit automation"}</h3><span>Changes save paused. Testing is optional.</span></header>
       <div class="form-grid">
         ${editor.automationId === undefined ? html`
           <label class="wide">Target workspace
@@ -160,7 +162,8 @@ function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsControl
   const definitions = state.snapshot?.definitions;
   if (definitions === undefined) return html`<p class="empty">${state.loading ? "Loading automations…" : "Automations unavailable."}</p>`;
   const archived = state.showArchived === true;
-  const visible = definitions.filter((definition) => (definition.archivedAt !== undefined) === archived);
+  const visible = visibleDefinitions(state);
+  const filter = state.filter ?? "all";
   const selected = visible.find((definition) => definition.id === state.selectedId);
   const emptyDetail = state.linkedId !== undefined ? "Linked automation unavailable in this workspace. Select an automation from the list."
     : archived ? "Archived automations can be restored here. Restoring leaves scheduling paused." : "Select an automation to see its overview, runs, and configuration.";
@@ -171,9 +174,13 @@ function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsControl
           <button type="button" aria-pressed=${!archived} @click=${() => { controller.showArchived(context, false); }}>Current · ${format.number(definitions.filter((definition) => definition.archivedAt === undefined).length)}</button>
           <button type="button" aria-pressed=${archived} @click=${() => { controller.showArchived(context, true); }}>Archived · ${format.number(definitions.filter((definition) => definition.archivedAt !== undefined).length)}</button>
         </div>
-        ${visible.length === 0 ? html`<p class="empty">${archived ? "No archived automations." : "No current automations. Create a disabled draft, test it, then enable its schedule."}</p>` : visible.map((definition) => html`
+        <div class="trigger-filter" role="group" aria-label="Filter by trigger">
+          ${([["all", "All"], ["scheduled", "Scheduled"], ["watch", "Watches"], ["manual", "Manual"]] as const).map(([id, label]) => html`<button type="button" aria-pressed=${filter === id} @click=${() => { controller.filterDefinitions(context, id); }}>${label}</button>`)}
+        </div>
+        ${visible.length === 0 ? html`<p class="empty">${filter !== "all" ? "No matching automations. Choose All to clear the filter." : archived ? "No archived automations." : "No current automations. Create a draft here or ask in chat to set up a watch."}</p>` : visible.map((definition) => html`
           <button type="button" class="automation-list-item" aria-current=${state.workspaceActivity !== true && selected?.id === definition.id ? "true" : "false"} @click=${() => { controller.selectDefinition(context, definition.id); }}>
-            <strong>${definition.name}</strong><span class="list-state">${definition.archivedAt !== undefined ? "Archived" : definition.enabled ? "Enabled" : "Paused"} · ${format.trigger(definition.trigger)}</span>
+            <span class="trigger-line">${triggerBadge(html, definition)}<span class=${automationStatus(definition) === "Check failed" ? "check-warning" : ""}>${automationStatus(definition)}</span></span>
+            <strong>${definition.name}</strong><span class="list-state">${triggerSummary(definition, format)}</span>
           </button>`)}
         <button type="button" class="activity-link" aria-pressed=${state.workspaceActivity === true} @click=${() => { controller.showWorkspaceActivity(context); }}>Workspace activity</button>
       </nav>
@@ -186,6 +193,9 @@ function renderDefinitions(html: HtmlTemplateTag, controller: AutomationsControl
 
 function renderDefinition(html: HtmlTemplateTag, controller: AutomationsController, context: WorkspacePanelContextV5, state: AutomationPanelState, definition: AutomationDefinition, format: AutomationFormatting) {
   const tested = definition.testedRevision === definition.revision;
+  const status = automationStatus(definition);
+  const expired = definition.trigger.type === "watch" && !definition.enabled && definition.trigger.expiresAt !== undefined && Date.parse(definition.trigger.expiresAt) <= Date.now();
+  const origin = definition.trigger.type === "watch" && definition.trigger.originSessionId !== undefined;
   const runs = (state.snapshot?.runs ?? []).filter((run) => run.automationId === definition.id);
   const latestSession = [...runs].filter((run) => run.sessionId !== undefined).sort((a, b) => b.queuedAt.localeCompare(a.queuedAt))[0];
   const latestRun = [...runs].sort((a, b) => b.queuedAt.localeCompare(a.queuedAt))[0];
@@ -197,12 +207,12 @@ function renderDefinition(html: HtmlTemplateTag, controller: AutomationsControll
   const costs = statistics === undefined ? costSummary(runs) : { count: stats.count, priced: stats.priced, total: stats.priced === 0 ? undefined : stats.totalMicros, average: stats.priced === 0 ? undefined : stats.totalMicros / stats.priced };
   return html`
     <article class="definition-card" style=${`border-top:3px solid ${automationColor(definition.id)}`}>
-      <header><div><h3>${definition.name}</h3>${definition.description === undefined ? null : html`<p>${definition.description}</p>`}</div><span class=${definition.enabled ? "status enabled" : "status"}>${archived ? "archived" : definition.enabled ? "enabled" : "paused"}</span></header>
+      <header><div>${triggerBadge(html, definition)}<h3>${definition.name}</h3>${definition.description === undefined ? null : html`<p>${definition.description}</p>`}</div><span class=${status === "Check failed" ? "status check-warning" : definition.enabled ? "status enabled" : "status"}>${status}</span></header>
       <div class="actions definition-actions">
         ${archived ? html`<button type="button" class="primary" ?disabled=${state.mutating} @click=${() => { void controller.setArchived(context, definition, false); }}>Restore paused</button><button type="button" data-lifecycle-action="archive" ?disabled=${state.mutating || blocked} @click=${() => { controller.confirmLifecycle(context, definition, "archive"); }}>Archive sessions / retry</button>` : html`
-          <button type="button" class="primary" ?disabled=${state.mutating} @click=${() => { void controller.runNow(context, definition); }}>Run now / test</button>
-          <button type="button" ?disabled=${state.mutating || (!definition.enabled && !tested)} title=${!definition.enabled && !tested ? "Run this exact revision successfully before enabling" : ""} @click=${() => { void controller.setEnabled(context, definition, !definition.enabled); }}>${definition.enabled ? "Pause" : "Enable"}</button>
-          <button type="button" ?disabled=${state.mutating} @click=${() => { controller.beginEdit(context, definition); }}>Edit</button>
+          <button type="button" class="primary" ?disabled=${state.mutating} @click=${() => { void controller.runNow(context, definition); }}>${definition.trigger.type === "watch" ? "Run action now (bypass watch)" : "Run now / test"}</button>
+          <button type="button" ?disabled=${state.mutating || expired} title=${expired ? "Set a future expiry in chat before enabling" : ""} @click=${() => { void controller.setEnabled(context, definition, !definition.enabled); }}>${definition.enabled ? "Pause" : "Enable"}</button>
+          <button type="button" ?disabled=${state.mutating || definition.trigger.type === "watch"} title=${definition.trigger.type === "watch" ? "Configure watches in chat" : ""} @click=${() => { controller.beginEdit(context, definition); }}>Edit</button>
           <button type="button" data-lifecycle-action="archive" ?disabled=${state.mutating || blocked} title="Archive pauses scheduling; active or unconfirmed runs must settle first" @click=${() => { controller.confirmLifecycle(context, definition, "archive"); }}>Archive</button>`}
         <button type="button" class="danger" data-lifecycle-action="delete" ?disabled=${state.mutating || runs.some(activeRun)} @click=${() => { controller.confirmLifecycle(context, definition, "delete"); }}>Delete</button>
       </div>
@@ -218,9 +228,9 @@ function renderDefinition(html: HtmlTemplateTag, controller: AutomationsControll
         ${([ ["overview", "Overview"], ["runs", "Runs"], ["configuration", "Configuration"] ] as const).map(([id, label]) => html`<button type="button" data-detail-tab=${id} aria-pressed=${tab === id} @click=${() => { controller.showDetailTab(context, id); }}>${label}</button>`)}
       </nav>
       ${tab === "overview" ? html`
-        <section class="schedule-summary"><h4>Schedule</h4><p>${format.trigger(definition.trigger)}</p><small>${archived ? `Archived ${format.date(definition.archivedAt ?? "")}` : definition.nextRunAt === undefined ? "No scheduled run" : `Next run ${format.date(definition.nextRunAt)}`} · Revision ${definition.revision}${tested ? " tested" : " needs test"}</small></section>
+        ${definition.trigger.type === "watch" ? watchOverview(html, definition, format) : html`<section class="schedule-summary"><h4>Schedule</h4><p>${format.trigger(definition.trigger)}</p><small>${archived ? `Archived ${format.date(definition.archivedAt ?? "")}` : definition.nextRunAt === undefined ? "No scheduled run" : `Next run ${format.date(definition.nextRunAt)}`} · Revision ${definition.revision}${tested ? " tested" : ""}</small></section>`}
         <section class="overview-metrics" aria-label="Run and cost summary">
-          <div><h4>Latest run</h4><strong>${latestRun?.status.replaceAll("_", " ") ?? "No runs yet"}</strong><small>${latestRun === undefined ? "Run a test to get started" : `${format.date(latestRun.queuedAt)} · ${format.duration(latestRun)}`}</small>${latestSession === undefined ? null : renderSessionLink(html, context, latestSession, "Open latest session")}</div>
+          <div><h4>Latest run</h4><strong>${latestRun?.status.replaceAll("_", " ") ?? "No runs yet"}</strong><small>${latestRun === undefined ? "No activity yet" : `${format.date(latestRun.queuedAt)} · ${format.duration(latestRun)}`}</small>${latestSession === undefined ? null : renderSessionLink(html, context, latestSession, "Open latest session")}</div>
           <div><h4>Estimated total</h4><strong>${format.cost(costs.total)}</strong><small>${format.number(costs.priced)} of ${format.number(costs.count)} runs priced</small></div>
           <div><h4>Average / priced run</h4><strong>${format.cost(costs.average)}</strong><small>${statistics === undefined ? "Recent loaded history" : "All retained history"}</small></div>
         </section>
@@ -228,7 +238,7 @@ function renderDefinition(html: HtmlTemplateTag, controller: AutomationsControll
         <section class="recent-sessions"><header><h4>Recent runs</h4><button type="button" @click=${(event: Event) => { focusDetailControl(event, '[data-detail-tab="runs"]'); controller.showDetailTab(context, "runs"); }}>View run history</button></header>
           ${runs.length === 0 ? html`<p class="empty">No runs yet.</p>` : [...runs].sort((a, b) => b.queuedAt.localeCompare(a.queuedAt)).slice(0, 5).map((run) => html`<div class="recent-run"><span><span class=${`run-status ${run.status}`}>${run.status.replaceAll("_", " ")}</span><small>${format.date(run.queuedAt)} · ${format.duration(run)}</small></span>${renderRunDetails(html, context, run)}${activeRun(run) ? html`<button type="button" ?disabled=${state.mutating || run.status === "cancelling"} @click=${() => { void controller.cancelRun(context, run); }}>Cancel</button>` : null}</div>`)}
         </section>` : tab === "runs" ? renderRuns(html, controller, context, state, format, runs) : html`
-        <section class="configuration"><h4>Execution settings</h4><dl><div><dt>Model</dt><dd>${formatModel(definition.model)}</dd></div><div><dt>Thinking</dt><dd>${formatThinking(definition.thinking)}</dd></div><div><dt>Timeout</dt><dd>${minutes(definition.timeoutMs)} minutes</dd></div><div><dt>Target</dt><dd>${definition.projectId} / ${definition.workspaceId}</dd></div><div><dt>Revision</dt><dd>${definition.revision}${tested ? " · tested" : " · needs test"}</dd></div></dl><h4>Prompt</h4><pre>${definition.prompt}</pre></section>`}
+        <section class="configuration"><h4>Execution settings</h4><dl>${origin ? html`<div><dt>Session settings</dt><dd>Keep originating session settings</dd></div>` : html`<div><dt>Model</dt><dd>${formatModel(definition.model)}</dd></div><div><dt>Thinking</dt><dd>${formatThinking(definition.thinking)}</dd></div><div><dt>Timeout</dt><dd>${minutes(definition.timeoutMs)} minutes</dd></div>`}<div><dt>Target</dt><dd>${definition.projectId} / ${definition.workspaceId}</dd></div><div><dt>Revision</dt><dd>${definition.revision}${tested ? " · tested" : ""}</dd></div></dl>${definition.trigger.type === "watch" ? watchSettings(html, definition.trigger, format) : null}<h4>Prompt</h4><pre>${definition.prompt}</pre></section>`}
     </article>
   `;
 }
@@ -363,6 +373,23 @@ const styles = `
 .automations-panel .sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 @media(max-width:700px){.automations-toolbar{align-items:flex-start;flex-direction:column}.automations-panel dl{grid-template-columns:1fr}}
 .automations-panel{font-size:14px;gap:20px;min-width:0}.automations-toolbar>div:first-child{display:block}.automations-toolbar h2{font-size:22px;font-weight:650;letter-spacing:-.025em}.automations-toolbar p{margin-top:4px}.automation-workbench{display:grid;grid-template-columns:minmax(200px,260px) minmax(0,1fr);border:1px solid var(--color-border);border-radius:10px;overflow:hidden;min-height:420px}.automation-list{border-right:1px solid var(--color-border);padding:12px;display:flex;flex-direction:column;gap:6px;background:var(--color-bg-secondary);min-width:0}.view-switch{display:flex;gap:4px;margin-bottom:10px;flex-wrap:wrap}.view-switch button{font-size:12px;padding:6px 8px}.view-switch button[aria-pressed=true],.detail-tabs button[aria-pressed=true]{color:var(--color-link,#79b8ff);border-color:var(--color-link,#79b8ff)}.automation-list-item{display:block;text-align:left;padding:12px;border:1px solid transparent;background:transparent;overflow-wrap:anywhere}.automation-list-item strong{display:block;font-size:13px;font-weight:600}.automation-list-item .list-state{display:block;color:var(--color-text-muted);font-size:11px;margin-top:5px}.automation-list-item[aria-current=true]{background:var(--color-bg);border-color:var(--color-border);box-shadow:inset 3px 0 var(--color-link,#79b8ff)}.activity-link{margin-top:14px;text-align:left;font-size:12px}.automation-detail{min-width:0;padding:22px}.automation-detail>.definition-card{border:0;border-radius:0;padding:0;background:transparent;gap:22px}.definition-card h3{font-size:22px;line-height:1.3;font-weight:650;letter-spacing:-.025em;overflow-wrap:anywhere}.definition-card header p{font-size:13px;line-height:1.6;max-width:65ch;margin-top:6px}.definition-actions{gap:6px}.automations-panel button.primary{background:var(--pi-surface);color:var(--pi-text);border-color:var(--pi-accent);font-weight:600}.detail-tabs{display:flex;gap:6px;border-bottom:1px solid var(--color-border);padding-bottom:10px;flex-wrap:wrap}.detail-tabs button{font-size:12px;background:transparent}.schedule-summary h4,.overview-metrics h4{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--color-text-muted);font-weight:500}.schedule-summary p{font-size:16px;margin:6px 0}.overview-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;border-block:1px solid var(--color-border);padding:18px 0}.overview-metrics>div{display:grid;align-content:start;gap:7px;min-width:0}.overview-metrics strong{font-size:18px;font-weight:600;overflow-wrap:anywhere}.overview-metrics small,.overview-metrics a{font-size:11px}.usage-note{font-size:11px;color:var(--color-text-muted);margin-top:-14px}.recent-sessions{display:grid;gap:10px}.recent-sessions h4,.configuration h4{font-size:14px;font-weight:600}.recent-run{display:flex;align-items:start;gap:12px;justify-content:space-between;border-bottom:1px solid var(--color-border);padding:10px 0;font-size:12px;overflow-wrap:anywhere}.recent-run small{display:block;margin-top:6px}.configuration{display:grid;gap:18px}.configuration pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.6;border:1px solid var(--color-border);border-radius:6px;padding:14px;max-height:420px;overflow:auto;margin:0}.lifecycle-confirmation{border:1px solid var(--color-border);border-radius:8px;padding:16px;display:grid;gap:12px}.lifecycle-confirmation p{font-size:13px;line-height:1.6}.session-retention{color:var(--color-text-muted)}.automations-panel button:focus-visible,.automations-panel a:focus-visible{outline:2px solid var(--color-link,#79b8ff);outline-offset:3px}.automation-detail>.empty{padding:12px}.automation-list>.empty{padding:12px;line-height:1.6}@media(max-width:850px){.automation-workbench{grid-template-columns:minmax(170px,210px) minmax(0,1fr)}.automation-detail{padding:16px}.overview-metrics{grid-template-columns:1fr;gap:16px}.overview-metrics strong{font-size:16px}}@media(max-width:600px){.automation-workbench{grid-template-columns:minmax(0,1fr)}.automation-list{border-right:0;border-bottom:1px solid var(--color-border);max-height:280px;overflow:auto}.automation-detail{padding:16px}.definition-card h3{font-size:20px}.recent-run{flex-wrap:wrap}}
+.automation-list .view-switch{margin-bottom:2px}
+.automations-panel .lifecycle-confirmation{min-width:0;overflow-wrap:anywhere;grid-template-columns:minmax(0,1fr)}
+.automations-panel .lifecycle-confirmation input[type=checkbox]{width:auto;vertical-align:middle}
+.watch-summary>p,.watch-settings dd{white-space:pre-wrap}
+.trigger-filter{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding-bottom:10px;border-bottom:1px solid var(--color-border)}
+.trigger-filter button{font-size:12px;padding:5px 2px;background:transparent;color:var(--color-text-muted);border-color:transparent}
+.trigger-filter button[aria-pressed=true]{color:var(--color-link);background:var(--color-bg);border-color:var(--color-border)}
+.trigger-filter button:hover,.automation-list-item:hover{background:var(--color-bg)}
+.trigger-line{display:flex;align-items:center;justify-content:space-between;gap:4px;flex-wrap:wrap;font-size:11px;color:var(--color-text-muted);margin-bottom:6px}
+.trigger-badge{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;line-height:16px;border-radius:5px;padding:2px 6px;color:var(--color-text-muted);background:color-mix(in srgb,currentColor 10%,transparent)}
+.trigger-badge.scheduled{color:var(--color-link)}.trigger-badge.watch{color:var(--color-success)}
+.definition-card header .trigger-badge{margin:10px 0 6px}.definition-card header .status{margin-top:10px}
+.definition-card header>div,.watch-summary,.configuration{min-width:0;overflow-wrap:anywhere}
+.watch-summary dl{margin-top:14px;gap:14px}.watch-settings code{white-space:pre-wrap}.watch-arg{display:block}
+.automations-panel .check-warning{color:var(--color-danger);font-weight:600}
+.watch-summary p.check-warning,.watch-summary p.watch-expiry{margin-top:14px;font-size:13px}
+@media(max-width:600px){.automation-list{max-height:340px}.trigger-filter{grid-template-columns:auto auto auto auto}.trigger-filter button{font-size:11px}.watch-summary dl,.configuration dl.watch-settings{grid-template-columns:1fr}}
 `;
 
 export { hasActiveRuns };

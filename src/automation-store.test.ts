@@ -42,6 +42,31 @@ afterEach(() => {
 });
 
 describe("AutomationStore", () => {
+  it("persists a recurring event cursor and its queued action together and fences stale checks after restart", () => {
+    const root = mkdtempSync(join(tmpdir(), "pi-web-watch-"));
+    tempRoots.push(root);
+    const path = join(root, "automations.sqlite");
+    const first = new AutomationStore(path);
+    stores.push(first);
+    const checkedAt = "2026-07-24T12:00:00.000Z";
+    const next = "2026-07-24T12:01:00.000Z";
+    const watch = first.insertDefinition(definition({ enabled: true, nextRunAt: checkedAt, trigger: {
+      type: "watch", source: { command: "/bin/probe", args: [] }, match: "event", recurring: true, intervalMs: 60000,
+    } }));
+    const state = { cursor: "event-1", checkedAt, failures: 0 };
+    first.settleWatch(watch, state, true, next, "run1");
+    first.close();
+    const reopened = new AutomationStore(path);
+    stores.push(reopened);
+    reopened.settleWatch(watch, { ...state, cursor: "stale" }, true, undefined, "run2");
+    expect(reopened.getDefinition(watch.id)).toMatchObject({ watchState: state, enabled: true, nextRunAt: next });
+    expect(reopened.listQueuedRuns()).toMatchObject([{ id: "run1", trigger: watch.trigger }]);
+    const current = reopened.getDefinition(watch.id);
+    if (!current) throw new Error("Missing watch");
+    reopened.requestCancellation("run1", "user", next);
+    expect(() => { reopened.settleWatch(current, { ...state, cursor: "event-2" }, true, undefined, "run1"); }).toThrow();
+    expect(reopened.getDefinition(watch.id)).toMatchObject({ watchState: state, enabled: true, nextRunAt: next });
+  });
   it("persists reversible archives separately from deletions across reopen", () => {
     const root = mkdtempSync(join(tmpdir(), "pi-web-automation-archive-"));
     tempRoots.push(root);

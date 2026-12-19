@@ -1,3 +1,4 @@
+import { parseWatch, type WatchState } from "../browser/watch.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { RuntimeDatabase } from "./sqlite.js";
@@ -30,6 +31,7 @@ interface AutomationRow {
   archived_at: string | null;
   revision: number;
   tested_revision: number | null;
+  watch_state: string | null;
   trigger_json: string;
   model_json: string;
   thinking_json: string;
@@ -184,7 +186,7 @@ export class AutomationStore {
         UPDATE automations SET
           workspace_path = ?, name = ?, description = ?, prompt = ?, enabled = ?, revision = ?,
           tested_revision = ?, trigger_json = ?, model_json = ?, thinking_json = ?, timeout_ms = ?,
-          abort_grace_ms = ?, next_run_at = ?, updated_at = ?
+          abort_grace_ms = ?, next_run_at = ?, updated_at = ?, watch_state = ?
         WHERE id = ? AND project_id = ? AND workspace_id = ? AND revision = ? AND deleted_at IS NULL
       `).run(
         definition.workspacePath,
@@ -201,6 +203,7 @@ export class AutomationStore {
         definition.abortGraceMs,
         definition.nextRunAt ?? null,
         definition.updatedAt,
+        definition.watchState ? stringify(definition.watchState) : null,
         definition.id,
         definition.projectId,
         definition.workspaceId,
@@ -229,6 +232,7 @@ export class AutomationStore {
       if (this.hasActiveRun(id) || this.hasUnknownRun(id)) throw new AutomationStoreConflictError("active-run", "Cannot archive or restore an automation with active or unconfirmed work");
       const result = this.db.prepare(`
         UPDATE automations SET archived_at = ?, enabled = 0, next_run_at = NULL,
+          watch_state = json_remove(watch_state, '$.triggeredAt'),
           tested_revision = CASE WHEN tested_revision = revision THEN revision + 1 ELSE NULL END,
           revision = revision + 1, updated_at = ?
         WHERE id = ? AND project_id = ? AND workspace_id = ? AND revision = ? AND deleted_at IS NULL
@@ -247,6 +251,18 @@ export class AutomationStore {
       ORDER BY next_run_at, created_at
     `).all(now);
     return rows.map(automationFromRow);
+  }
+
+  settleWatch(definition: AutomationDefinition, state: WatchState, fire: boolean, next: string | undefined, runId: string): void {
+    this.db.transaction(() => {
+      if (this.hasActiveRun(definition.id) || this.hasUnknownRun(definition.id)) return;
+      const result = this.db.prepare(`UPDATE automations SET watch_state = ?, next_run_at = ?, enabled = ?, updated_at = ?
+        WHERE id = ? AND revision = ? AND enabled = 1 AND next_run_at = ? AND archived_at IS NULL AND deleted_at IS NULL`)
+        .run(stringify(fire && next === undefined ? { ...state, triggeredAt: state.checkedAt } : state), next ?? null, next !== undefined ? 1 : 0, state.checkedAt, definition.id, definition.revision, definition.nextRunAt ?? null);
+      if (result.changes === 1 && fire) {
+        this.insertRun(runFromDefinition(definition, { id: runId, source: "scheduled", scheduledFor: definition.nextRunAt ?? state.checkedAt, queuedAt: state.checkedAt, status: "queued" }));
+      }
+    })();
   }
 
   claimScheduledOccurrence(definition: AutomationDefinition, nextRunAt: string | undefined, now: string, runId: string): AutomationRun {
@@ -559,8 +575,8 @@ export class AutomationStore {
     `);
     const current = this.db.prepare<[], { version: number | null }>("SELECT MAX(version) AS version FROM automation_schema").get();
     if (current === undefined) throw new Error("Could not read automations database schema version");
-    if ((current.version ?? 0) > 2) throw new Error(`Unsupported automations database schema: ${String(current.version)}`);
-    if ((current.version ?? 0) === 2) return;
+    if ((current.version ?? 0) > 3) throw new Error(`Unsupported automations database schema: ${String(current.version)}`);
+    if ((current.version ?? 0) === 3) return;
     if ((current.version ?? 0) === 0) this.db.transaction(() => {
       this.db.exec(`
         CREATE TABLE automations (
@@ -642,10 +658,16 @@ export class AutomationStore {
         INSERT INTO automation_schema(version, applied_at) VALUES (1, datetime('now'));
       `);
     })();
-    this.db.transaction(() => {
+    if ((current.version ?? 0) < 2) this.db.transaction(() => {
       this.db.exec(`
         ALTER TABLE automations ADD COLUMN archived_at TEXT;
         INSERT INTO automation_schema(version, applied_at) VALUES (2, datetime('now'));
+      `);
+    })();
+    this.db.transaction(() => {
+      this.db.exec(`
+        ALTER TABLE automations ADD COLUMN watch_state TEXT;
+        INSERT INTO automation_schema(version, applied_at) VALUES (3, datetime('now'));
       `);
     })();
   }
@@ -663,6 +685,7 @@ function automationFromRow(row: AutomationRow): AutomationDefinition {
     enabled: row.enabled === 1,
     ...(row.archived_at === null ? {} : { archivedAt: row.archived_at }),
     revision: row.revision,
+    ...(row.watch_state === null ? {} : { watchState: parseStoredWatchState(row.watch_state) }),
     ...(row.tested_revision === null ? {} : { testedRevision: row.tested_revision }),
     trigger: parseStoredTrigger(row.trigger_json),
     model: parseStoredModel(row.model_json),
@@ -776,12 +799,23 @@ function stringify(value: unknown): string {
   return JSON.stringify(value);
 }
 
+function parseStoredWatchState(value: string): WatchState {
+  const record = parseStoredRecord(value);
+  const state: WatchState = { checkedAt: storedString(record, "checkedAt"), failures: storedNumber(record, "failures") };
+  for (const key of ["error", "fingerprint", "cursor", "triggeredAt"] as const) {
+    if (record[key] !== undefined) state[key] = storedString(record, key);
+  }
+  if (typeof record["matched"] === "boolean") state.matched = record["matched"];
+  return state;
+}
+
 function parseStoredTrigger(value: string): AutomationTrigger {
   const record = parseStoredRecord(value);
   const type = storedString(record, "type");
   if (type === "manual") return { type };
   if (type === "once") return { type, at: storedString(record, "at") };
   if (type === "interval") return { type, intervalMs: storedNumber(record, "intervalMs") };
+  if (type === "watch") return parseWatch(record, true);
   if (type === "cron") return { type, expression: storedString(record, "expression"), timeZone: storedString(record, "timeZone") };
   throw new Error(`Invalid automation trigger in database: ${type}`);
 }

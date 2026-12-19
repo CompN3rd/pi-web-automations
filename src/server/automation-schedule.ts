@@ -1,4 +1,5 @@
-import { Cron } from "croner";
+import { parseWatch } from "../browser/watch.js";
+import { Cron, CronPattern } from "croner";
 import type { AutomationTrigger } from "./contracts.js";
 
 export const MIN_AUTOMATION_INTERVAL_MS = 60_000;
@@ -9,6 +10,11 @@ export const DEFAULT_AUTOMATION_ABORT_GRACE_MS = 15_000;
 
 export function validateAutomationTrigger(trigger: AutomationTrigger, now = new Date()): AutomationTrigger {
   switch (trigger.type) {
+    case "watch": {
+      const watch = parseWatch(trigger, true);
+      if (watch.expiresAt !== undefined && Date.parse(watch.expiresAt) <= now.getTime()) throw new Error("Watch expiry must be in the future");
+      return watch;
+    }
     case "manual":
       return trigger;
     case "once": {
@@ -28,9 +34,8 @@ export function validateAutomationTrigger(trigger: AutomationTrigger, now = new 
       requireTimeZone(trigger.timeZone);
       const cron = cronFor(expression, trigger.timeZone);
       const first = cron.nextRun(now);
-      const second = first === null ? null : cron.nextRun(first);
       if (first === null) throw new Error("Cron expression has no future occurrence");
-      if (second !== null && second.getTime() - first.getTime() < MIN_AUTOMATION_INTERVAL_MS) {
+      if (new CronPattern(expression, trigger.timeZone).second.filter((slot) => slot === 1).length > 1) {
         throw new Error("Cron schedules must run no more than once per minute");
       }
       return { type: "cron", expression, timeZone: trigger.timeZone };
@@ -40,6 +45,7 @@ export function validateAutomationTrigger(trigger: AutomationTrigger, now = new 
 
 export function initialAutomationNextRunAt(trigger: AutomationTrigger, now = new Date()): string | undefined {
   switch (trigger.type) {
+    case "watch": return now.toISOString();
     case "manual":
       return undefined;
     case "once":
@@ -56,6 +62,7 @@ export function initialAutomationNextRunAt(trigger: AutomationTrigger, now = new
 /** Advance from a persisted occurrence and coalesce downtime into at most one subsequent occurrence. */
 export function advanceAutomationNextRunAt(trigger: AutomationTrigger, scheduledFor: string, now = new Date()): string | undefined {
   switch (trigger.type) {
+    case "watch": throw new Error("Watch advancement requires an observation");
     case "manual":
     case "once":
       return undefined;

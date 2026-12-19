@@ -48,7 +48,19 @@ export interface AutomationEditor {
   timeoutMs: number;
 }
 
+export type TriggerFilter = "all" | "scheduled" | "watch" | "manual";
+
+export function triggerKind({ trigger }: AutomationDefinition): Exclude<TriggerFilter, "all"> {
+  return trigger.type === "manual" || trigger.type === "watch" ? trigger.type : "scheduled";
+}
+
+export function visibleDefinitions(state: AutomationPanelState): AutomationDefinition[] {
+  return state.snapshot?.definitions.filter((item) => (item.archivedAt !== undefined) === (state.showArchived === true)
+    && (state.filter === undefined || state.filter === "all" || triggerKind(item) === state.filter)) ?? [];
+}
+
 export interface AutomationPanelState {
+  filter?: TriggerFilter;
   context: WorkspacePanelContextV5;
   snapshot?: AutomationSnapshot;
   loading: boolean;
@@ -78,12 +90,13 @@ type PanelNavigation = NonNullable<WorkspacePanelContextV5["navigation"]> & {
   patch?(values: Readonly<Record<string, string | null>>): void;
 };
 
-function navigate(context: WorkspacePanelContextV5, archived: boolean, id: string | undefined, tab: string): boolean {
+function navigate(context: WorkspacePanelContextV5, archived: boolean, id: string | undefined, tab: string, filter: TriggerFilter | undefined): boolean {
   const navigation: PanelNavigation | undefined = context.navigation;
   if (!navigation?.patch) return false;
   // The host validates the workspace and query snapshot. Let its next render apply
   // the route; never fall back to a local selection after a stale write is refused.
-  navigation.patch({ automation: id ?? null, view: archived ? "archived" : null, tab: tab === "overview" ? null : tab });
+  const stale = navigation.query["filter"] !== undefined && filter === "all";
+  navigation.patch({ ...(stale ? { filter: null } : {}), automation: id ?? null, view: archived ? "archived" : null, tab: tab === "overview" ? null : tab });
   return true;
 }
 
@@ -109,14 +122,15 @@ export class AutomationsController {
     const state = this.stateFor(context);
     const navigation: PanelNavigation | undefined = context.navigation;
     if (!navigation?.patch) return state;
-    const { automation, view, tab } = navigation.query;
-    const key = JSON.stringify([automation, view, tab]);
+    const { automation, view, tab, filter } = navigation.query;
+    const key = JSON.stringify([automation, view, tab, filter]);
     if (key !== state.routeKey) {
       state.routeKey = key;
       delete state.confirmation;
       delete state.selectedId;
       delete state.linkedId;
       state.showArchived = view === "archived";
+      state.filter = filter === "watch" || filter === "manual" || filter === "scheduled" ? filter : "all";
       state.workspaceActivity = tab === "activity";
       state.detailTab = tab === "configuration" || tab === "runs" ? tab : "overview";
       if (!state.workspaceActivity && automation !== undefined) {
@@ -259,7 +273,7 @@ export class AutomationsController {
     if (editor.automationId === undefined) {
       const draft: AutomationDraft = editorDraft(editor);
       await this.mutate(context, { action: "create", projectId: editor.projectId, workspaceId: editor.workspaceId, draft: json(draft) },
-        `Automation draft created in project ${editor.projectId}, workspace ${editor.workspaceId}. Open that workspace to test and enable it.`);
+        `Automation draft created in project ${editor.projectId}, workspace ${editor.workspaceId}. Open that workspace to enable it.`);
     } else {
       const patch: AutomationPatch = { ...editorDraft(editor), description: editor.description };
       await this.mutate(context, {
@@ -267,7 +281,7 @@ export class AutomationsController {
         automationId: editor.automationId,
         expectedRevision: editor.expectedRevision ?? 0,
         patch: json(patch),
-      }, "Automation saved; run it successfully before enabling");
+      }, "Automation saved paused; testing is optional");
     }
     if (state.error === undefined) delete state.editor;
   }
@@ -286,16 +300,34 @@ export class AutomationsController {
 
   selectDefinition(context: WorkspacePanelContextV5, id: string): void {
     const state = this.stateFor(context);
-    if (navigate(context, state.showArchived === true, id, state.detailTab ?? "overview")) return;
+    if (navigate(context, state.showArchived === true, id, state.detailTab ?? "overview", state.filter)) return;
     state.selectedId = id;
     state.workspaceActivity = false;
     delete state.confirmation;
     this.render(state);
   }
 
+  filterDefinitions(context: WorkspacePanelContextV5, filter: TriggerFilter): void {
+    const state = this.stateFor(context);
+    const current = state.snapshot?.definitions.find((item) => item.id === state.selectedId);
+    const keep = current !== undefined && (filter === "all" || triggerKind(current) === filter);
+    const navigation: PanelNavigation | undefined = context.navigation;
+    if (navigation?.patch) {
+      navigation.patch({ filter: filter === "all" ? null : filter, automation: keep ? current.id : null,
+        view: state.showArchived === true ? "archived" : null, tab: null });
+      return;
+    }
+    state.filter = filter;
+    state.workspaceActivity = false;
+    state.detailTab = "overview";
+    delete state.confirmation;
+    this.reconcileSelection(state);
+    this.render(state);
+  }
+
   showArchived(context: WorkspacePanelContextV5, archived: boolean): void {
     const state = this.stateFor(context);
-    if (navigate(context, archived, undefined, "overview")) return;
+    if (navigate(context, archived, undefined, "overview", state.filter)) return;
     state.showArchived = archived;
     state.workspaceActivity = false;
     delete state.selectedId;
@@ -306,14 +338,14 @@ export class AutomationsController {
 
   showDetailTab(context: WorkspacePanelContextV5, tab: "overview" | "runs" | "configuration"): void {
     const state = this.stateFor(context);
-    if (navigate(context, state.showArchived === true, state.selectedId, tab)) return;
+    if (navigate(context, state.showArchived === true, state.selectedId, tab, state.filter)) return;
     state.detailTab = tab;
     this.render(state);
   }
 
   showWorkspaceActivity(context: WorkspacePanelContextV5): void {
     const state = this.stateFor(context);
-    if (navigate(context, state.showArchived === true, undefined, "activity")) return;
+    if (navigate(context, state.showArchived === true, undefined, "activity", state.filter)) return;
     state.workspaceActivity = true;
     delete state.confirmation;
     this.render(state);
@@ -541,13 +573,14 @@ export class AutomationsController {
       if (linked) {
         state.showArchived = linked.archivedAt !== undefined;
         state.selectedId = linked.id;
+        if (state.filter !== triggerKind(linked)) state.filter = "all";
       } else {
         delete state.selectedId;
         delete state.confirmation;
       }
       return;
     }
-    const visible = state.snapshot?.definitions.filter((definition) => (definition.archivedAt !== undefined) === (state.showArchived === true)) ?? [];
+    const visible = visibleDefinitions(state);
     if (visible.some((definition) => definition.id === state.selectedId)) return;
     const first = visible[0];
     if (first === undefined) delete state.selectedId;

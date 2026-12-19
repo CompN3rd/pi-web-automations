@@ -7,7 +7,7 @@ import type { JsonValue } from "@jmfederico/pi-web/plugin-api";
 import type { PiWebHostPiSessionConnection, ServerPluginActivationContextV5, ServerPluginPeerRequestContextV5 } from "@jmfederico/pi-web/server-plugin-api";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { chatRecord } from "./browser/chat-protocol.js";
-import { registerAutomationChatTool } from "./chat-tool.js";
+import companion from "./companion.js";
 import { AUTOMATION_REPLY, AUTOMATION_REQUEST } from "./companion-protocol.js";
 import plugin from "./server-plugin.js";
 import { AutomationStore } from "./server/automation-store.js";
@@ -34,10 +34,10 @@ async function fixture(machineId: string, execution = false) {
   };
   let execute: ((args: unknown[]) => Promise<unknown>) | undefined;
   let validate: ((input: Record<string, JsonValue>) => unknown) | undefined;
-  const hooks = new Map<string, () => void>();
+  const hooks = new Map<string, (event?: unknown) => void>();
   const api: Pick<ExtensionAPI, "on" | "events" | "registerTool"> = {
     events: bus,
-    on: (name, handler) => { hooks.set(name, () => { Reflect.apply(handler, undefined, [{}, {}]); }); return () => undefined; },
+    on: (name, handler) => { hooks.set(name, (event = {}) => { Reflect.apply(handler, undefined, [event, { hasPendingMessages: () => false, isIdle: () => true }]); }); return () => undefined; },
     registerTool: (value) => {
       expect(value.exposure).toBe("deferred");
       expect(value.promptSnippet).toContain("discover");
@@ -48,7 +48,9 @@ async function fixture(machineId: string, execution = false) {
       execute = async (args) => { const result: unknown = await Reflect.apply(value.execute.bind(value), value, args); return result; };
     },
   };
-  registerAutomationChatTool(api);
+  const sendUserMessage = vi.fn((content: unknown) => { hooks.get("message_start")?.({ message: { role: "user", content } }); });
+  companion({ ...api, sendUserMessage, setModel: vi.fn(), getThinkingLevel: vi.fn(), setThinkingLevel: vi.fn() });
+  hooks.get("session_start")?.();
   // Two host-authorized selections alias one cwd/native session, but have separate connections.
   const authority = (id: string) => ({ project: { id: `p-${id}`, name: `Project ${id}`, path: `/${id}` }, workspace: { projectId: `p-${id}`, id, label: id, path: `/${id}`, isMain: true } });
   let taskRequest: Record<string, unknown> | undefined;
@@ -74,6 +76,10 @@ async function fixture(machineId: string, execution = false) {
     return Promise.resolve({ sessionId: `task-${machineId}` });
   });
   const connect = vi.fn((selection: { projectId: string; workspaceId: string; sessionId: string }) => {
+    if (selection.sessionId === "origin" && selection.workspaceId === "z-current") {
+      const connection: PiWebHostPiSessionConnection = { ...bus, signal: new AbortController().signal, close: vi.fn() };
+      return Promise.resolve(connection);
+    }
     if (execution && selection.sessionId === `task-${machineId}` && selection.workspaceId === "a-other") return Promise.resolve(taskConnection);
     throw new Error("Management must not connect to a session bus");
   });
@@ -96,6 +102,7 @@ async function fixture(machineId: string, execution = false) {
     "pi-sessions": { version: 1, create: createSession, run: () => Promise.reject(new Error("unused")) },
     "pi-session-events": { version: 1, connect },
     workspaces: { version: 1, resolve },
+    "session-state": { version: 1, read: () => Promise.resolve({ revision: "" }), write: vi.fn() },
     "session-lifecycle": { version: 1, get: lifecycleGet, archive: archiveSession, restore: restoreSession, delete: deleteSession, pin: vi.fn(), unpin: vi.fn() },
     catalog: { version: 1,
       projects: { list: projectsList, get: () => Promise.reject(new Error("unused")) },
@@ -116,7 +123,7 @@ async function fixture(machineId: string, execution = false) {
   seeding = false;
   const query = async (params: unknown, signal = new AbortController().signal) => {
     if (!execute) throw new Error("Tool not registered");
-    const result = await execute(["call", params, signal, undefined, { cwd }]);
+    const result = await execute(["call", params, signal, undefined, { cwd, sessionManager: { getSessionId: () => "origin" } }]);
     return chatRecord(result);
   };
   let cwd = "/z-current";
@@ -141,7 +148,7 @@ async function fixture(machineId: string, execution = false) {
     Reflect.apply(accept, undefined, [() => backend]);
   });
   const close = () => { session.abort(); };
-  return { archivedSessions, sessionGet, lifecycleGet, archiveSession, restoreSession, deleteSession, projectsList, workspacesList, request, query, connect, saved, lifetime, close, bus, hooks, resolve, validate, createSession, finishTask, targetIds,
+  return { sendUserMessage, archivedSessions, sessionGet, lifecycleGet, archiveSession, restoreSession, deleteSession, projectsList, workspacesList, request, query, connect, saved, lifetime, close, bus, hooks, resolve, validate, createSession, finishTask, targetIds,
     setCwd: (value: string) => { cwd = value; },
     unavailable: () => { available = false; },
     fixtureStore: () => { const store = new AutomationStore(join(root, "automations.sqlite")); cleanups.push(() => { store.close(); }); return store; } };
@@ -150,6 +157,36 @@ async function fixture(machineId: string, execution = false) {
 async function settle() { for (let i = 0; i < 20; i += 1) await Promise.resolve(); }
 
 describe("host companion backend management boundary", () => {
+  it("arms from chat and submits the saved action to the proven origin without creating or archiving a session", async () => {
+    const f = await fixture("local");
+    const trigger = { type: "watch", intervalMs: 60000, match: "equals", equals: true, source: { command: "/bin/echo", args: ['{"value":true}'] } };
+    const draft = { name: "origin watch", prompt: "Check the export", trigger, model: { mode: "default" }, thinking: { mode: "default" } };
+    const input = { action: "create", activate: true, notifyOrigin: true, draft };
+    expect(f.validate?.(input)).toEqual(input);
+    await expect(f.request("z-current", "manage", { ...input, originProof: { sessionId: "origin", token: "forged" } })).rejects.toThrow("proof failed");
+    await expect(f.query({ action: "create", draft: { ...draft, trigger: { ...trigger, originSessionId: "other" } } })).rejects.toThrow("watch fields");
+    const saved = chatRecord(chatRecord((await f.query(input))["details"])["definition"]);
+    expect(saved).toMatchObject({ enabled: true, trigger: { originSessionId: "origin" } });
+    expect(f.sendUserMessage).not.toHaveBeenCalled();
+    const target = { automationId: saved["id"], expectedRevision: 1 };
+    await f.query({ action: "run", ...target });
+    await settle();
+    expect(f.sendUserMessage).toHaveBeenCalledWith(draft.prompt, { deliverAs: "followUp", expandPromptTemplates: false });
+    expect(f.createSession).not.toHaveBeenCalled();
+    await f.query({ action: "archive", ...target, archiveSessions: true });
+    expect(f.archiveSession).not.toHaveBeenCalled();
+  });
+
+  it("creates and edits active schedules without a test run", async () => {
+    const f = await fixture("local");
+    const draft = { name: "direct", prompt: "Check", trigger: { type: "interval", intervalMs: 60000 }, model: { mode: "default" }, thinking: { mode: "default" } };
+    const saved = chatRecord(chatRecord((await f.query({ action: "create", activate: true, draft }))["details"])["definition"]);
+    expect(saved["enabled"]).toBe(true);
+    expect(typeof saved["nextRunAt"]).toBe("string");
+    const update = await f.query({ action: "update", automationId: saved["id"], expectedRevision: 1, activate: true, patch: { prompt: "Updated" } });
+    expect(update["details"]).toMatchObject({ definition: { enabled: true, revision: 2 } });
+    expect(f.createSession).not.toHaveBeenCalled();
+  });
   it("uses a single catalog scan for agent list and keeps fresh authority checks", async () => {
     const f = await fixture("local");
     f.resolve.mockClear();
@@ -335,7 +372,8 @@ describe("host companion backend management boundary", () => {
       expect(f.validate?.({ action, ...target })).toEqual({ action, ...target });
       await expect(f.query({ action, automationId })).rejects.toThrow(`${action} requires expectedRevision`);
     }
-    await expect(f.query({ action: "enable", ...target })).rejects.toThrow(`Automations on this hosted session's machine: Automation ${automationId}, project p-a-other, workspace a-other: Run this automation successfully before enabling`);
+    expect((await f.query({ action: "enable", ...target }))["details"]).toMatchObject({ definition: { enabled: true } });
+    expect(f.createSession).not.toHaveBeenCalled();
     await f.query({ action: "update", ...target, patch: { trigger: { type: "interval", intervalMs: 60000 } } });
     target.expectedRevision = 2;
     const queued = chatRecord((await f.query({ action: "run", ...target }))["details"]);
@@ -378,7 +416,7 @@ describe("host companion backend management boundary", () => {
     f.finishTask("cancelled"); await settle();
     expect((await f.query({ action: "inspect", automationId }))["details"]).toMatchObject({ definition: { enabled: false }, runs: [{ status: "cancelled", sessionId: `task-${machineId}`, attempt: { forceStopped: false } }] });
     expect((await f.query(input))["details"]).toMatchObject({ run: { status: "cancelled" } });
-    await expect(f.query({ action: "enable", automationId, expectedRevision: 1 })).rejects.toThrow("successfully before enabling");
+    expect((await f.query({ action: "enable", automationId, expectedRevision: 1 }))["details"]).toMatchObject({ definition: { enabled: true } });
   });
 
   it.each(["inspect", "update", "run", "enable", "pause", "archive", "restore", "delete", "cancel"])("resolves only the stored target workspace for %s", async (action) => {
@@ -390,8 +428,7 @@ describe("host companion backend management boundary", () => {
     const input = { action, automationId, expectedRevision: 1, ...(action === "update" ? { patch: { prompt: "Updated promptly" } } : {}), ...(action === "cancel" ? { runId: "missing-run" } : {}) };
     // Inspect has no revision field; use its strict request shape.
     const request = action === "inspect" ? { action, automationId } : action === "cancel" ? { action, automationId, runId: "missing-run" } : input;
-    if (action === "enable") await expect(f.query(request)).rejects.toThrow("successfully before enabling");
-    else if (action === "cancel") await expect(f.query(request)).rejects.toThrow("run not found");
+    if (action === "cancel") await expect(f.query(request)).rejects.toThrow("run not found");
     else if (action === "restore") await expect(f.query(request)).rejects.toThrow("not archived");
     else await f.query(request);
     expect(f.resolve).toHaveBeenCalled();
@@ -582,8 +619,8 @@ describe("host companion backend management boundary", () => {
     expect(chatRecord(updated["definition"])).not.toHaveProperty("testedRevision");
     expect(chatRecord(updated["definition"])).not.toHaveProperty("description");
     await expect(f.query(edit)).rejects.toThrow("changed by another client");
-    await expect(f.request("a-other", "manage", { action: "enable", automationId: targetId, expectedRevision: 2 })).rejects.toThrow("successfully before enabling");
-    expect(store.getDefinition(targetId)).toMatchObject({ revision: 2, enabled: false });
+    await f.request("a-other", "manage", { action: "enable", automationId: targetId, expectedRevision: 2 });
+    expect(store.getDefinition(targetId)).toMatchObject({ revision: 2, enabled: true });
     expect(store.listRuns("p-a-other", "a-other")).toEqual([]);
   });
 

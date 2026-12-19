@@ -36,6 +36,7 @@ export class AutomationFormatting {
   }
 
   trigger(trigger: AutomationTrigger): string {
+    if (trigger.type === "watch") return `${trigger.recurring === true ? "Recurring" : "One-shot"} watch · ${trigger.match} · every ${this.number(trigger.intervalMs / 1000)}s · ${trigger.originSessionId !== undefined ? "origin" : "new session"}`;
     if (trigger.type === "manual") return "Manual only";
     if (trigger.type === "once") return `Once at ${this.date(trigger.at)}`;
     if (trigger.type === "interval") return `Every ${this.number(Math.max(1, Math.round(trigger.intervalMs / 60_000)))} minutes`;

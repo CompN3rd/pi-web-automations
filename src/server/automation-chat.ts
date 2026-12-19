@@ -16,10 +16,10 @@ export class AutomationChat {
     lifecycle: PluginSessionLifecycleV1,
   ) { this.archiver = new SessionArchiver(catalog, lifecycle); }
 
-  async query(current: WorkspaceSelection | undefined, data: unknown, signal: AbortSignal, currentWorkspacePath?: unknown) {
+  async query(current: WorkspaceSelection | undefined, data: unknown, signal: AbortSignal, currentWorkspacePath?: unknown, proof?: unknown) {
     const input = validateAutomationAction(data);
     return withManagementReads(String(input["action"]), signal, this.lifetime,
-      (reads) => this.queryInput(current, input, reads, currentWorkspacePath));
+      (reads) => this.queryInput(current, input, reads, currentWorkspacePath, proof));
   }
 
   private async discoverTargets(reads: ManagementReads) {
@@ -32,7 +32,7 @@ export class AutomationChat {
     return targets;
   }
 
-  private async queryInput(current: WorkspaceSelection | undefined, input: Record<string, unknown>, reads: ManagementReads, hint: unknown) {
+  private async queryInput(current: WorkspaceSelection | undefined, input: Record<string, unknown>, reads: ManagementReads, hint: unknown, proof: unknown) {
     const signal = reads.signal;
     signal.throwIfAborted();
     const machine = { id: "local", name: hostname(), scope: "backend machine" };
@@ -43,11 +43,21 @@ export class AutomationChat {
       if (!hasTarget && !current && typeof hint === "string") current = currentWorkspace(await this.discoverTargets(reads), hint);
       const scope = hasTarget ? { projectId: chatString(input["projectId"]), workspaceId: chatString(input["workspaceId"]) } : current;
       if (!scope) throw new Error("Current workspace is ambiguous or unavailable; discover targets and supply BOTH exact projectId/workspaceId");
+      const draft = parseDraft(input["draft"]);
+      if (input["notifyOrigin"] === true) {
+        if (draft.trigger.type !== "watch") throw new Error("Origin delivery requires a watch");
+        const origin = chatRecord(proof);
+        const sessionId = chatString(origin["sessionId"]);
+        const token = chatString(origin["token"]);
+        const target = await resolve(scope);
+        await reads.read("verify originating session", () => this.service.proveOrigin({ ...scope, workspacePath: target.workspace.path }, sessionId, token));
+        draft.trigger.originSessionId = sessionId;
+      }
       const authority = await resolve(scope);
       this.lifetime.throwIfAborted(); signal.throwIfAborted();
-      const definition = this.service.create({ ...scope, workspacePath: authority.workspace.path }, parseDraft(input["draft"]));
+      const definition = this.service.create({ ...scope, workspacePath: authority.workspace.path }, draft, input["activate"] === true);
       return { machine, project: authority.project, workspace: authority.workspace, saved: true, definition,
-        message: "Saved disabled draft. Run/test this revision successfully before enabling its schedule." };
+        message: definition.enabled ? "Saved and enabled." : "Saved disabled draft. Enable when ready; testing is optional." };
     }
     if (action === "list") {
       const requested = input["projectId"] !== undefined
@@ -95,9 +105,9 @@ export class AutomationChat {
       if (Object.keys(patchInput).length === 0 || Object.hasOwn(patchInput, "enabled")) throw new Error("Provide saved requirements to edit; enabling is not a requirements edit");
       const patch = parsePatch(patchInput);
       if (Object.keys(patch).length === 0) throw new Error("Provide saved requirements to edit");
-      const saved = this.service.update(automationId, { ...scope, workspacePath: authority.workspace.path, expectedRevision: revision, ...patch });
+      const saved = this.service.update(automationId, { ...scope, workspacePath: authority.workspace.path, expectedRevision: revision, ...patch, enabled: input["activate"] === true });
       return { ...attribution, project: authority.project, workspace: authority.workspace, saved: true, definition: saved,
-        message: "Saved requirements and paused schedule. Run/test the new revision successfully before enabling. Unconfirmed work remains blocked." };
+        message: saved.enabled ? "Saved and enabled." : "Saved requirements and paused schedule. Testing is optional. Unconfirmed work remains blocked." };
     }
     if (action !== "inspect") {
       const revision = input["expectedRevision"];
@@ -134,7 +144,7 @@ export class AutomationChat {
         return { ...result, deleted: true, message: "Definition deleted; run history and session identities retained. Session deletion is outside this plugin’s scope. Deletion does not stop or confirm uncertain session work." };
       }
       const saved = perform(() => this.service.update(automationId, { ...target, expectedRevision: revision, enabled: action === "enable" }));
-      return { ...result, definition: saved, message: action === "enable" ? "Schedule enabled for the successfully tested revision." : "Schedule paused; this does not cancel existing runs." };
+      return { ...result, definition: saved, message: action === "enable" ? "Schedule enabled." : "Schedule paused; this does not cancel existing runs." };
     }
     return { ...attribution, project: authority.project, workspace: authority.workspace, definition,
       runs: this.service.listRuns(scope, { automationId, limit: 20 }) };

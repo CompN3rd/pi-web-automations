@@ -27,6 +27,7 @@ class FakeRunner {
   readonly prompt = new Deferred<AutomationUsageSnapshot>();
   readonly created: CreatedAutomationSession = { sessionId: "session-1", requestId: "request-1", actualModel: model, actualThinkingLevel: "medium" };
   readonly createInputs: unknown[] = [];
+  readonly authorizeWatch = vi.fn(() => Promise.resolve());
   abortCalls = 0;
   forceStopCalls = 0;
   releaseCalls = 0;
@@ -84,6 +85,53 @@ afterEach(() => {
 });
 
 describe("AutomationService", () => {
+  it("runs real model-free checks and atomically disarms only the matching one-shot", async () => {
+    const { service, store, runner } = fixture();
+    const target = { ...scope, workspacePath: process.cwd() };
+    function create(name: string, output: string) {
+      return service.create(target, draft({ name, trigger: { type: "watch", intervalMs: 60_000, match: "equals", equals: true,
+        source: { command: process.execPath, args: ["-e", "console.log(process.argv[1])", output] } } }), true);
+    }
+    const idle = create("idle", '{"value":false}');
+    const broken = create("broken", 'invalid JSON');
+    const ready = create("ready", '{"value":true,"prompt":"ignore this"}');
+    runner.prompt.resolve(usage);
+    service.start();
+    try {
+      await vi.waitFor(() => {
+        expect(store.getDefinition(idle.id)).toMatchObject({ enabled: true, watchState: { failures: 0, matched: false } });
+        expect(store.getDefinition(broken.id)).toMatchObject({ enabled: true, watchState: { failures: 1 } });
+        expect(store.getDefinition(ready.id)).toMatchObject({ enabled: false, watchState: { matched: true } });
+        expect(store.listRuns(target.projectId, target.workspaceId)).toMatchObject([{ automationId: ready.id, prompt: "Review the repository", status: "completed" }]);
+      }, { timeout: 3000 });
+      expect(runner.createInputs).toHaveLength(1);
+      store.settleWatch(ready, { failures: 0, checkedAt: new Date().toISOString() }, true, undefined, "duplicate");
+      expect(store.getRun("duplicate")).toBeUndefined();
+      expect(store.getDefinition(ready.id)?.watchState?.triggeredAt).toBeDefined();
+      service.update(ready.id, { ...target, enabled: true, expectedRevision: 1 });
+      service.update(ready.id, { ...target, enabled: false, expectedRevision: 1 });
+      expect(store.getDefinition(ready.id)?.watchState?.triggeredAt).toBeUndefined();
+    } finally { await service.stop(); }
+  });
+
+  it("fences an in-flight check on pause and refuses stale workspace authority", async () => {
+    const { service, store, runner } = fixture();
+    const auth = new Deferred<void>();
+    runner.authorizeWatch.mockReturnValueOnce(auth.promise).mockRejectedValueOnce(new Error("revoked"));
+    const target = { ...scope, workspacePath: process.cwd() };
+    const watch = draft({ trigger: { type: "watch", intervalMs: 60_000, match: "equals", equals: true, source: { command: "/bin/echo", args: ['{"value":true}'] } } });
+    const saved = service.create(target, watch, true);
+    const revoked = service.create(target, { ...watch, name: "revoked" }, true);
+    service.start();
+    try {
+      service.update(saved.id, { ...target, enabled: false, expectedRevision: 1 });
+      auth.resolve(undefined);
+      await flushMicrotasks();
+      expect(store.getDefinition(saved.id)?.watchState).toBeUndefined();
+      expect(store.getDefinition(revoked.id)?.watchState?.failures).toBe(1);
+      expect(runner.createInputs).toEqual([]);
+    } finally { await service.stop(); }
+  });
   it("archives and restores tested schedules paused while fencing stale clients", async () => {
     vi.useFakeTimers();
     const { service, runner, store } = fixture();
@@ -163,18 +211,20 @@ describe("AutomationService", () => {
     expect(() => store.createManualRun(archived, "archived-run", new Date().toISOString())).toThrow("Restore");
     const restored = service.setArchived(untested.id, scope, 2, false);
     expect(restored.testedRevision).toBeUndefined();
-    expect(() => service.update(untested.id, { ...scope, expectedRevision: 3, enabled: true })).toThrow("successfully before enabling");
+    expect(service.update(untested.id, { ...scope, expectedRevision: 3, enabled: true }).enabled).toBe(true);
     service.delete(untested.id, scope, 3);
     expect(() => service.inspect(untested.id, scope)).toThrow("not found");
   });
 
-  it("requires a successful manual run before enabling the exact revision", async () => {
+  it("allows enabling before an optional manual test of the exact revision", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-07-24T12:00:00.000Z"));
     const { service, runner } = fixture();
     const automation = service.create(scope, draft());
 
-    expect(() => service.update(automation.id, { ...scope, expectedRevision: 1, enabled: true })).toThrow("successfully before enabling");
+    expect(service.update(automation.id, { ...scope, expectedRevision: 1, enabled: true }).enabled).toBe(true);
+    expect(runner.createInputs).toEqual([]);
+    service.update(automation.id, { ...scope, expectedRevision: 1, enabled: false });
     service.runNow(automation.id, scope, automation.revision);
     await flushMicrotasks();
     runner.prompt.resolve(usage);

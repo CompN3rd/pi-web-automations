@@ -1,3 +1,5 @@
+import { parseWatch, type WatchTrigger, type WatchState } from "./watch.js";
+
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
 export const AUTOMATIONS_CONTRACT_VERSION = 1;
@@ -6,6 +8,7 @@ export const AUTOMATIONS_OPERATIONS = Object.freeze({
 } as const);
 
 export type AutomationTrigger =
+  | WatchTrigger
   | { type: "manual" }
   | { type: "once"; at: string }
   | { type: "interval"; intervalMs: number }
@@ -46,6 +49,7 @@ export interface AutomationDefinition {
   archivedAt?: string;
   revision: number;
   testedRevision?: number;
+  watchState?: WatchState;
   trigger: AutomationTrigger;
   model: AutomationModelPolicy;
   thinking: AutomationThinkingPolicy;
@@ -195,6 +199,7 @@ function parseDefinition(value: unknown): AutomationDefinition {
     ...(archivedAt === undefined ? {} : { archivedAt }),
     revision: expectNumber(record["revision"], "definition.revision"),
     ...(testedRevision === undefined ? {} : { testedRevision }),
+    ...(record["watchState"] === undefined ? {} : { watchState: parseWatchStatus(record["watchState"]) }),
     trigger,
     model,
     thinking,
@@ -268,10 +273,18 @@ export function parseModel(value: unknown): AutomationModel {
   const record = expectRecord(value, "model");
   return { provider: expectString(record["provider"], "model.provider"), id: expectString(record["id"], "model.id"), name: expectString(record["name"], "model.name"), thinkingLevels: expectArray(record["thinkingLevels"], "model.thinkingLevels").map((level) => expectString(level, "thinking level")) };
 }
+function parseWatchStatus(input: unknown): WatchState {
+  const data = expectRecord(input, "watchState");
+  const error = optionalString(data["error"], "watchState.error");
+  const triggeredAt = optionalString(data["triggeredAt"], "watchState.triggeredAt");
+  return { checkedAt: expectString(data["checkedAt"], "checkedAt"), failures: expectNumber(data["failures"], "failures"),
+    ...(triggeredAt !== undefined ? { triggeredAt } : {}), ...(error !== undefined ? { error } : {}) };
+}
 function parseTrigger(value: unknown): AutomationTrigger {
   const record = expectRecord(value, "trigger"); const type = expectString(record["type"], "trigger.type");
   if (type === "manual") return { type };
   if (type === "once") return { type, at: expectString(record["at"], "trigger.at") };
+  if (type === "watch") return parseWatch(record, true);
   if (type === "interval") return { type, intervalMs: expectNumber(record["intervalMs"], "trigger.intervalMs") };
   if (type === "cron") return { type, expression: expectString(record["expression"], "trigger.expression"), timeZone: expectString(record["timeZone"], "trigger.timeZone") };
   throw invalid("trigger.type");

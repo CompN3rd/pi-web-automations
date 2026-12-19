@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { PiWebHostPiSessionConnection, PiWebHostPiSessionsV1, PiWebHostPiSessionEventsV1, PiWebHostWorkspacesV1 } from "@jmfederico/pi-web/server-plugin-api";
+import type { AutomationScope } from "./contracts.js";
+import type { PluginSessionLifecycleV1, PluginSessionStateV1, PiWebHostPiSessionConnection, PiWebHostPiSessionsV1, PiWebHostPiSessionEventsV1, PiWebHostWorkspacesV1 } from "@jmfederico/pi-web/server-plugin-api";
 import { AUTOMATION_REQUEST, AUTOMATION_REPLY, isRecord, type AutomationPreparation } from "../companion-protocol.js";
 import { parseUsage, parseModel, type AutomationModel, type AutomationUsageSnapshot } from "../browser/contracts.js";
 
@@ -24,7 +25,58 @@ export class AutomationSessionRunner {
     private readonly events: PiWebHostPiSessionEventsV1,
     private readonly workspaces: PiWebHostWorkspacesV1,
     private readonly lifetime: AbortSignal,
+    private readonly origin?: { lifecycle: PluginSessionLifecycleV1; state: PluginSessionStateV1 },
   ) {}
+
+  async authorizeWatch(scope: AutomationScope): Promise<void> {
+    this.lifetime.throwIfAborted();
+    const authority = await this.workspaces.resolve({ projectId: scope.projectId, workspaceId: scope.workspaceId });
+    this.lifetime.throwIfAborted();
+    if (authority.workspace.path !== scope.workspacePath) throw new Error("Watch workspace moved");
+  }
+
+  async proveOrigin(scope: AutomationScope, sessionId: string, token: string): Promise<void> {
+    const connection = await this.events.connect({ projectId: scope.projectId, workspaceId: scope.workspaceId, sessionId });
+    try {
+      const reply = await this.exchange({ sessionId, requestId: randomUUID(), connection }, "prove", {}, 5000);
+      if (reply["token"] !== token) throw new Error("Origin session proof failed");
+    } finally { connection.close(); }
+  }
+
+  async notifyOrigin(scope: AutomationScope, sessionId: string, prompt: string, canSend: () => boolean): Promise<void> {
+    if (!this.origin) throw new Error("Missing session capabilities");
+    const target = { projectId: scope.projectId, workspaceId: scope.workspaceId, sessionId };
+    const signal = AbortSignal.any([this.lifetime, AbortSignal.timeout(15_000)]);
+    const { state, lifecycle } = this.origin;
+    const prepare = async () => {
+      await this.authorizeWatch(scope);
+      if ((await lifecycle.get(target, { signal })).archived) throw new Error("Origin archived");
+      // A state read hosts an evicted session without starting a turn.
+      await state.read(target, "automations", { signal });
+      return this.events.connect(target);
+    };
+    signal.throwIfAborted();
+    const connection = await new Promise<PiWebHostPiSessionConnection>((resolve, reject) => {
+      const abort = () => { reject(new Error("Origin connection timed out")); };
+      signal.addEventListener("abort", abort, { once: true });
+      void prepare().then((connected) => {
+        signal.removeEventListener("abort", abort);
+        if (signal.aborted) connected.close();
+        else resolve(connected);
+      }, (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(error instanceof Error ? error : new Error("Origin unavailable"));
+      });
+    });
+    try {
+      // Hosting a saved session can take time. Recheck immediately before emitting.
+      if ((await lifecycle.get(target, { signal })).archived) throw new Error("Origin archived");
+      signal.throwIfAborted();
+      if (!canSend()) throw new AutomationPromptError("Delivery cancelled");
+      const reply = await this.exchange({ sessionId, requestId: randomUUID(), connection }, "notice", { prompt }, 5000);
+      if (reply["status"] !== "completed") throw new AutomationPromptError(errorText(reply));
+    } finally { connection.close(); }
+  }
 
   models(): AutomationModel[] { return []; } // No pre-session catalog capability exists.
 
@@ -76,7 +128,7 @@ export class AutomationSessionRunner {
     return Promise.resolve();
   }
 
-  private async exchange(session: CreatedAutomationSession, operation: "prepare" | "run", input: object, timeoutMs?: number): Promise<Record<string, unknown>> {
+  private async exchange(session: CreatedAutomationSession, operation: "prepare" | "run" | "prove" | "notice", input: object, timeoutMs?: number): Promise<Record<string, unknown>> {
     const connection = session.connection;
     if (!connection) throw new Error("Automation companion connection missing");
     const signal = AbortSignal.any([this.lifetime, connection.signal]);
@@ -85,7 +137,7 @@ export class AutomationSessionRunner {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await new Promise<Record<string, unknown>>((resolve, reject) => {
-        const fail = (message: string) => { reject(operation === "run" ? new AutomationExecutionUnknownError(message) : new Error(message)); };
+        const fail = (message: string) => { reject(operation === "run" || operation === "notice" ? new AutomationExecutionUnknownError(message) : new Error(message)); };
         onAbort = () => { fail("Automation connection interrupted; inspect the conversation. Work may continue."); };
         if (signal.aborted) { onAbort(); return; }
         signal.addEventListener("abort", onAbort, { once: true });

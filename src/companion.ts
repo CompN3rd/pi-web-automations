@@ -20,9 +20,10 @@ const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as co
 
 /** Session-local companion, not an exclusive host lease. Pi owns event listener cleanup. */
 export default function companion(pi: Pick<ExtensionAPI, "on" | "events" | "setModel" | "getThinkingLevel" | "setThinkingLevel" | "sendUserMessage" | "registerTool">): void {
-  registerAutomationChatTool(pi);
+  const pendingToken = registerAutomationChatTool(pi);
   let context: ExtensionContext | undefined;
   let active: Task | undefined;
+  let notice: { prompt: string; finish: (accepted: boolean) => void } | undefined;
   let abandoned: { requestId: string; error: string } | undefined;
   const reply = (task: Task, operation: CompanionReply["operation"], result: Omit<CompanionReply, "requestId" | "operation">) => {
     pi.events.emit(AUTOMATION_REPLY, { requestId: task.requestId, operation, ...result });
@@ -36,7 +37,7 @@ export default function companion(pi: Pick<ExtensionAPI, "on" | "events" | "setM
     if (task.phase !== "running") reply(task, "prepare", { status: "unknown", error });
   };
   pi.on("session_start", (_event, ctx) => { context = ctx; });
-  pi.on("session_shutdown", () => { abandon("Session shut down or reloaded; inspect the conversation"); context = undefined; });
+  pi.on("session_shutdown", () => { notice?.finish(false); abandon("Session shut down or reloaded; inspect the conversation"); context = undefined; });
   pi.on("before_agent_start", (event) => {
     if (!active) return;
     // Pi 1.2 also starts runs from custom messages, which have no user prompt.
@@ -44,9 +45,11 @@ export default function companion(pi: Pick<ExtensionAPI, "on" | "events" | "setM
     else abandon("Another prompt interfered; inspect the conversation before replacing this automation");
   });
   pi.on("message_start", (event) => {
-    if (!active || event.message.role !== "user") return;
+    if ((!active && !notice) || event.message.role !== "user") return;
     const content = event.message.content;
     const text = typeof content === "string" ? content : content.filter((part) => part.type === "text").map((part) => part.text).join("");
+    if (notice?.prompt === text) notice.finish(true);
+    if (!active) return;
     // A queued continuation may repeat the same text and need not fire
     // before_agent_start again. Only the first matching message is ours.
     if (active.initialUserMessageSeen || text !== active.prompt) {
@@ -78,6 +81,37 @@ export default function companion(pi: Pick<ExtensionAPI, "on" | "events" | "setM
     reply(task, "run", { status, usage: task.usage, ...(status === "failed" ? { error: task.error ?? `Agent ended without successful completion (${task.stopReason ?? "not started"})` } : {}) });
   });
   const handleRequest = async (data: unknown): Promise<void> => {
+    if (isRecord(data) && typeof data["requestId"] === "string") {
+      const { operation, requestId } = data;
+      if (operation === "prove") {
+        pi.events.emit(AUTOMATION_REPLY, { operation, requestId, status: "ready", token: pendingToken() ?? "" });
+        return;
+      }
+      if (operation === "notice" && typeof data["prompt"] === "string") {
+        if (!context || active || notice || context.hasPendingMessages()) {
+          pi.events.emit(AUTOMATION_REPLY, { operation, requestId, status: "failed", error: "Origin unavailable or executing an automation" });
+          return;
+        }
+        // sendUserMessage returns void even on asynchronous admission failure.
+        // Observe the actual message start or an empty-to-pending follow-up queue.
+        const origin = context;
+        const timeout = setTimeout(() => { finish(false); }, 3000);
+        const finish = (accepted: boolean) => {
+          if (notice?.finish !== finish) return;
+          clearTimeout(timeout);
+          notice = undefined;
+          pi.events.emit(AUTOMATION_REPLY, { operation, requestId, ...(accepted ? { status: "completed" }
+            : { status: "unknown", error: "Origin admission unconfirmed; inspect the conversation" }) });
+        };
+        notice = { prompt: data["prompt"], finish };
+        const busy = !origin.isIdle();
+        try {
+          pi.sendUserMessage(data["prompt"], { deliverAs: "followUp", expandPromptTemplates: false });
+          if (busy) setTimeout(() => { if (notice?.finish === finish && origin.hasPendingMessages()) finish(true); }, 0);
+        } catch { finish(false); }
+        return;
+      }
+    }
     if (!isRequest(data)) return;
     const { requestId, operation } = data;
     if (operation === "run" && abandoned?.requestId === requestId) {
@@ -97,7 +131,7 @@ export default function companion(pi: Pick<ExtensionAPI, "on" | "events" | "setM
     if (operation === "prepare") {
       const task: Task = { requestId, phase: "preparing", started: false, initialUserMessageSeen: false, cancelling: false,
         usage: { scope: "assistant_messages", quality: "partial", tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, capturedAt: "" } };
-      if (!context || active || !context.isIdle() || context.hasPendingMessages()) {
+      if (!context || active || notice || !context.isIdle() || context.hasPendingMessages()) {
         reply(task, "prepare", { status: "failed", error: "Companion not ready or session busy" }); return;
       }
       active = task;

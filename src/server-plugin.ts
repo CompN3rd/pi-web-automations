@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_WORKSPACES_CAPABILITY } from "@jmfederico/pi-web/server-plugin-api";
+import { PI_WEB_HOST_SESSION_STATE_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_WORKSPACES_CAPABILITY } from "@jmfederico/pi-web/server-plugin-api";
 import type { PiWebServerPluginV5, ServerPluginActivationV5, ServerPluginActivationContextV5 } from "@jmfederico/pi-web/server-plugin-api";
 import { chatRecord } from "./browser/chat-protocol.js";
 import { AutomationChat } from "./server/automation-chat.js";
@@ -11,7 +11,7 @@ import { AutomationStore } from "./server/automation-store.js";
 const plugin: PiWebServerPluginV5 = {
   apiVersion: 5,
   name: "Automations",
-  requires: [PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_WORKSPACES_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY],
+  requires: [PI_WEB_HOST_PI_SESSIONS_CAPABILITY, PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY, PI_WEB_HOST_WORKSPACES_CAPABILITY, PI_WEB_HOST_CATALOG_CAPABILITY, PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY, PI_WEB_HOST_SESSION_STATE_CAPABILITY],
   activate: createAutomationActivation,
 };
 export default plugin;
@@ -41,11 +41,13 @@ export function createAutomationActivation(context: ServerPluginActivationContex
             const input = chatRecord(request.input);
             const hint = input["currentWorkspacePath"];
             delete input["currentWorkspacePath"];
+            const proof = input["originProof"];
+            delete input["originProof"];
             // A cwd is only a discovery hint, never authority. Aliases are ambiguous.
             const current = request.scope.kind === "workspace"
               ? { projectId: request.scope.project.id, workspaceId: request.scope.workspace.id }
               : undefined;
-            return toJsonValue(await management.query(current, input, request.signal, hint));
+            return toJsonValue(await management.query(current, input, request.signal, hint, proof));
           })();
         }
         if (request.scope.kind !== "workspace") throw new Error("This operation requires workspace scope");
@@ -58,10 +60,13 @@ export function createAutomationActivation(context: ServerPluginActivationContex
         const sessions = capabilities.resolve(PI_WEB_HOST_PI_SESSIONS_CAPABILITY);
         const events = capabilities.resolve(PI_WEB_HOST_PI_SESSION_EVENTS_CAPABILITY);
         const workspaces = capabilities.resolve(PI_WEB_HOST_WORKSPACES_CAPABILITY);
+        const catalog = capabilities.resolve(PI_WEB_HOST_CATALOG_CAPABILITY);
+        const lifecycle = capabilities.resolve(PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY);
+        const state = capabilities.resolve(PI_WEB_HOST_SESSION_STATE_CAPABILITY);
         store = new AutomationStore(join(context.dataDirectory, "automations.sqlite"));
-        service = new AutomationService(store, new AutomationSessionRunner(sessions, events, workspaces, context.lifetimeSignal), pluginLogger(context));
+        service = new AutomationService(store, new AutomationSessionRunner(sessions, events, workspaces, context.lifetimeSignal, { lifecycle, state }), pluginLogger(context));
         service.start();
-        chat = new AutomationChat(service, workspaces, capabilities.resolve(PI_WEB_HOST_CATALOG_CAPABILITY), context.lifetimeSignal, capabilities.resolve(PI_WEB_HOST_SESSION_LIFECYCLE_CAPABILITY));
+        chat = new AutomationChat(service, workspaces, catalog, context.lifetimeSignal, lifecycle);
         phase = "ready";
       } catch (error) {
         phase = "failed";

@@ -6,6 +6,7 @@ import {
   type AutomationPatch,
 } from "../browser/contracts.js";
 import { AutomationService, AutomationServiceError } from "./automation-service.js";
+import { parseWatch } from "../browser/watch.js";
 import type { AutomationScope } from "./contracts.js";
 
 export class AutomationBackend {
@@ -86,6 +87,7 @@ export function parsePatch(value: unknown): AutomationPatch {
 function parseTrigger(value: unknown): AutomationDraft["trigger"] {
   const record = requireRecord(value, "trigger");
   const type = stringValue(record["type"], "trigger.type");
+  if (type === "watch") return parseWatch(record);
   if (type === "manual") { requireKeys(record, ["type"]); return { type }; }
   if (type === "once") { requireKeys(record, ["type", "at"]); return { type, at: stringValue(record["at"], "trigger.at") }; }
   if (type === "interval") { requireKeys(record, ["type", "intervalMs"]); return { type, intervalMs: integer(record["intervalMs"], "trigger.intervalMs", 1) }; }
@@ -93,7 +95,7 @@ function parseTrigger(value: unknown): AutomationDraft["trigger"] {
     requireKeys(record, ["type", "expression", "timeZone"]);
     return { type, expression: stringValue(record["expression"], "trigger.expression"), timeZone: stringValue(record["timeZone"], "trigger.timeZone") };
   }
-  throw new AutomationInputError("invalid-input", "trigger.type must be manual, once, interval, or cron");
+  throw new AutomationInputError("invalid-input", "trigger.type must be manual, once, interval, cron, or watch");
 }
 
 function parseModel(value: unknown): AutomationDraft["model"] {

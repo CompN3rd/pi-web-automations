@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { evaluateWatch, observeWatch } from "./watch.js";
+import type { WatchState } from "../browser/watch.js";
 import type {
   AutomationDefinition,
   AutomationDraft,
@@ -64,6 +66,7 @@ export class AutomationServiceError extends Error {
 }
 
 export class AutomationService {
+  private readonly probes = new Map<string, AbortController>();
   private readonly active = new Map<string, ActiveAutomationRun>();
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
@@ -73,7 +76,7 @@ export class AutomationService {
 
   constructor(
     private readonly store: AutomationStore,
-    private readonly runner: Pick<AutomationSessionRunner, "models" | "create" | "run" | "snapshot" | "abort" | "release">,
+    private readonly runner: Pick<AutomationSessionRunner, "models" | "create" | "run" | "snapshot" | "abort" | "release"> & Partial<Pick<AutomationSessionRunner, "authorizeWatch" | "notifyOrigin" | "proveOrigin">>,
     private readonly logger: AutomationServiceLogger = noopLogger,
     private readonly now: () => Date = () => new Date(),
   ) {}
@@ -93,6 +96,7 @@ export class AutomationService {
   /** Lifetime ingress is already closed: do not attempt cancellation over a revoked connection. */
   stop(): Promise<void> {
     this.stopping = true;
+    for (const probe of this.probes.values()) probe.abort();
     if (this.pollTimer !== undefined) clearInterval(this.pollTimer);
     this.pollTimer = undefined;
     for (const context of this.active.values()) {
@@ -150,7 +154,12 @@ export class AutomationService {
     };
   }
 
-  create(scope: AutomationScope, draft: AutomationDraft): AutomationDefinition {
+  async proveOrigin(scope: AutomationScope, sessionId: string, token: string): Promise<void> {
+    if (!this.runner.proveOrigin) throw new Error("Origin delivery unavailable");
+    await this.runner.proveOrigin(scope, sessionId, token);
+  }
+
+  create(scope: AutomationScope, draft: AutomationDraft, activate = false): AutomationDefinition {
     const workspace = scope;
     const now = this.now();
     const trigger = validateAutomationTrigger(draft.trigger, now);
@@ -166,7 +175,7 @@ export class AutomationService {
       name: requireText(draft.name, "name", 120),
       ...(description === undefined ? {} : { description }),
       prompt: requireText(draft.prompt, "prompt", 100_000),
-      enabled: false,
+      enabled: activate,
       revision: 1,
       trigger,
       model,
@@ -176,6 +185,8 @@ export class AutomationService {
       createdAt: now.toISOString(),
       updatedAt: now.toISOString(),
     };
+    const next = activate ? initialAutomationNextRunAt(trigger, now) : undefined;
+    if (next !== undefined) definition.nextRunAt = next;
     try {
       const created = this.store.insertDefinition(definition);
       return created;
@@ -197,14 +208,14 @@ export class AutomationService {
       || request.model !== undefined
       || request.thinking !== undefined
       || request.timeoutMs !== undefined;
-    if (definitionChanged && request.enabled === true) throw new AutomationServiceError("Test the updated automation before enabling it", 409);
+    if (definitionChanged && current.trigger.type === "watch" && current.trigger.originSessionId !== undefined) throw new AutomationServiceError("Recreate origin watches from the originating session to change their instructions", 409);
 
     const now = this.now();
     let trigger = request.trigger === undefined ? current.trigger : validateAutomationTrigger(request.trigger, now);
     const enabled = request.enabled ?? (definitionChanged ? false : current.enabled);
+    if (!definitionChanged && enabled && current.enabled && trigger.type === "watch") return current;
     if (enabled) trigger = validateAutomationTrigger(trigger, now);
     if (enabled && this.store.hasUnknownRun(id)) throw new AutomationServiceError("Automation blocked by unconfirmed work; inspect Sessions before creating a replacement", 409);
-    if (enabled && current.testedRevision !== current.revision) throw new AutomationServiceError("Run this automation successfully before enabling it", 409);
     const revision = definitionChanged ? current.revision + 1 : current.revision;
     let model = current.model;
     let thinking = current.thinking;
@@ -235,8 +246,11 @@ export class AutomationService {
     const nextRunAt = enabled ? initialAutomationNextRunAt(trigger, now) : undefined;
     if (nextRunAt !== undefined) updated.nextRunAt = nextRunAt;
     if (definitionChanged) delete updated.testedRevision;
+    if (request.trigger !== undefined) delete updated.watchState;
+    if (enabled && updated.watchState) delete updated.watchState.triggeredAt;
     try {
       const saved = this.store.replaceDefinition(updated, request.expectedRevision);
+      this.probes.get(id)?.abort();
       return saved;
     } catch (error) {
       throw conflictFrom(error);
@@ -249,7 +263,9 @@ export class AutomationService {
     if (!archived && definition.archivedAt === undefined) throw new AutomationServiceError("Automation is not archived; restore requires an archived definition", 409);
     if ((definition.archivedAt !== undefined) === archived) return definition;
     try {
-      return this.store.setDefinitionArchived(id, scope.projectId, scope.workspaceId, expectedRevision, archived, this.nowIso());
+      const saved = this.store.setDefinitionArchived(id, scope.projectId, scope.workspaceId, expectedRevision, archived, this.nowIso());
+      this.probes.get(id)?.abort();
+      return saved;
     } catch (error) {
       throw conflictFrom(error);
     }
@@ -266,6 +282,7 @@ export class AutomationService {
     const definition = this.requireDefinition(id, scope);
     if (definition.revision !== expectedRevision) throw new AutomationServiceError("Automation was changed by another client", 409);
     try {
+      this.probes.get(id)?.abort();
       if (!this.store.archiveDefinition(id, scope.projectId, scope.workspaceId, this.nowIso())) {
         throw new AutomationServiceError("Automation not found", 404);
       }
@@ -320,6 +337,12 @@ export class AutomationService {
       const now = this.now();
       for (const definition of this.store.listDueDefinitions(now.toISOString())) {
         try {
+          if (definition.trigger.type === "watch") {
+            if (this.probes.size < 4 && !this.probes.has(definition.id) && !this.store.hasActiveRun(definition.id) && !this.store.hasUnknownRun(definition.id)) {
+              this.observe(this.checkWatch(definition), { automationId: definition.id }, "watch settlement failed");
+            }
+            continue;
+          }
           const nextRunAt = advanceAutomationNextRunAt(definition.trigger, definition.nextRunAt ?? now.toISOString(), now);
           this.store.claimScheduledOccurrence(definition, nextRunAt, now.toISOString(), randomUUID());
         } catch (error) {
@@ -330,6 +353,42 @@ export class AutomationService {
     } finally {
       this.ticking = false;
     }
+  }
+
+  private async checkWatch(definition: AutomationDefinition): Promise<void> {
+    const { trigger, watchState: prior, id } = definition;
+    if (trigger.type !== "watch") return;
+    const controller = new AbortController();
+    this.probes.set(id, controller);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    const expiry = trigger.expiresAt !== undefined ? Date.parse(trigger.expiresAt) : Infinity;
+    try {
+      let fire = false;
+      let state: WatchState = prior ? { ...prior } : { checkedAt: this.nowIso(), failures: 0 };
+      if (this.now().getTime() < expiry) {
+        try {
+          const check = async () => {
+            if (!this.runner.authorizeWatch) throw new Error("Missing workspace authority");
+            await this.runner.authorizeWatch(definition);
+            signal.throwIfAborted();
+            return observeWatch(trigger, definition.workspacePath, prior, signal);
+          };
+          const result = await Promise.race([check(), new Promise<never>((_, reject) => {
+            signal.addEventListener("abort", () => { reject(new Error("Probe interrupted")); }, { once: true });
+          })]);
+          ({ fire, state } = evaluateWatch(trigger, prior, result, this.nowIso()));
+        } catch {
+          state = { ...prior, checkedAt: this.nowIso(), failures: (prior?.failures ?? 0) + 1, error: signal.aborted ? "Watch check timed out" : "Check failed: verify workspace access, probe and JSON output" };
+        }
+      }
+      if (this.stopping || this.storeClosed || controller.signal.aborted) return;
+      const now = this.now().getTime();
+      if (now >= expiry) { fire = false; state.error = "Expired"; }
+      const delay = trigger.intervalMs * 2 ** Math.min(state.failures, 5);
+      const next = now >= expiry || (fire && trigger.recurring !== true) ? undefined : new Date(Math.min(expiry, now + delay)).toISOString();
+      this.store.settleWatch(definition, state, fire, next, randomUUID());
+      if (fire) this.drainQueue();
+    } finally { this.probes.delete(id); }
   }
 
   private drainQueue(): void {
@@ -370,6 +429,14 @@ export class AutomationService {
       }
       if (isTerminalRunStatus(run.status)) return;
 
+      if (run.trigger.type === "watch" && run.trigger.originSessionId !== undefined) {
+        if (!this.runner.notifyOrigin) throw new Error("Origin delivery unavailable");
+        // Never record a user's pre-existing session as an archiveable automation session.
+        const runId = run.id;
+        await this.runner.notifyOrigin(run, run.trigger.originSessionId, run.prompt, () => !this.stopping && !this.storeClosed && this.store.getRun(runId)?.status === "starting");
+        if (!this.isStoreClosed()) this.store.finishRun(runId, { status: "completed", completedAt: this.nowIso(), reason: "notice_submitted" });
+        return;
+      }
       const session = await this.runner.create(
         { projectId: run.projectId, workspaceId: run.workspaceId, model: run.configuredModel, thinking: run.configuredThinking },
         (created) => { this.acceptCreatedSession(context, created); },
@@ -431,7 +498,8 @@ export class AutomationService {
       const usage = context.session === undefined || latest.sessionId === undefined
         ? undefined
         : await this.runner.snapshot(context.session, this.nowIso());
-      if (error instanceof AutomationExecutionUnknownError || (latest.status === "running" || latest.status === "cancelling") && !(error instanceof AutomationPromptError)) {
+      const originNotice = latest.trigger.type === "watch" && latest.trigger.originSessionId !== undefined;
+      if (error instanceof AutomationExecutionUnknownError || (!originNotice && (latest.status === "running" || latest.status === "cancelling") && !(error instanceof AutomationPromptError))) {
         this.markUnknown(context, errorMessage(error));
       } else if (latest.status === "cancelling" || context.cancellationKind !== undefined) {
         this.finishCancellation(context.runId, latest.cancellationKind ?? context.cancellationKind ?? "user", usage);

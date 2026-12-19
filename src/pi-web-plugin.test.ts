@@ -428,6 +428,44 @@ describe("standalone Automations browser plugin", () => {
       expect(selected?.[0]?.value).toBe("fixed:high");
     } finally { render(null, container); }
   });
+  it("filters by trigger and distinguishes a consumed watch from pause or failure without relying on loaded runs", async () => {
+    const panel = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal }).contributions.workspacePanels?.[0];
+    if (!panel) throw new Error("Expected Automations panel");
+    const trigger = { type: "watch", intervalMs: 60000, match: "becomes", equals: true, source: { url: "https://example.com/status", path: ["ready"] } };
+    const checkedAt = "2026-03-14T09:00:00Z";
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>().mockResolvedValue(successSnapshot([
+      fixedDefinition(), fixedDefinition({ id: "daily", trigger: { type: "interval", intervalMs: 60000 } }),
+      fixedDefinition({ id: "done", name: "Ready", trigger, watchState: { checkedAt, failures: 0, triggeredAt: checkedAt } }),
+      fixedDefinition({ id: "paused", trigger, watchState: { checkedAt, failures: 0 } }),
+      fixedDefinition({ id: "broken", enabled: true, trigger, watchState: { checkedAt, failures: 1, error: "Timeout" } }),
+    ]));
+    const context = panelContext(backend);
+    const container = document.createElement("div"); document.body.append(container);
+    const draw = () => { render(panel.render(context), container); };
+    const click = (label: string) => {
+      const button = [...container.querySelectorAll("button")].find((item) => item.textContent.trim() === label);
+      if (!button) throw new Error(`Missing ${label}`);
+      button.click(); draw();
+    };
+    try {
+      draw(); await settle(); draw();
+      click("Watches");
+      expect([...container.querySelectorAll(".trigger-line > span:last-child")].map((item) => item.textContent)).toEqual(["Triggered", "Paused", "Check failed"]);
+      expect(container.querySelector(".definition-card .status")?.textContent).toBe("Triggered");
+      expect(container.querySelector(".watch-summary")?.textContent).toContain("Action queued");
+      click("Configuration");
+      expect(container.querySelector(".watch-settings")?.textContent).toContain("The value changes to true");
+      expect(container.querySelector(".watch-settings")?.textContent).toContain("https://example.com/status");
+      expect(container.querySelectorAll(".configuration pre")).toHaveLength(1);
+      click("Scheduled");
+      expect(container.querySelectorAll(".automation-list-item")).toHaveLength(1);
+      expect(container.querySelector(".trigger-badge")?.textContent).toBe("Scheduled");
+      click("Archived · 0");
+      expect(container.textContent).toContain("No matching automations");
+      expect(container.querySelector(".definition-card")).toBeNull();
+    } finally { render(null, container); }
+  });
+
   it("restores scoped links and history without replaying actions or selecting a substitute", async () => {
     const panel = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal }).contributions.workspacePanels?.[0];
     if (!panel) throw new Error("Expected Automations panel");
