@@ -48,7 +48,7 @@ function script(js: string, args: string[] = []) {
 
 describe("registered input, documentation, backend parser", () => {
   it("routes both docs JSON snippets through the real Pi schema and backend without invoking a host", () => {
-    const examples = Array.from(readFileSync("docs/watches.md", "utf8").matchAll(/```json\n([\s\S]*?)\n```/gu), (match) => chatRecord(JSON.parse(match[1] ?? "")));
+    const examples = Array.from(readFileSync("docs/watches.md", "utf8").matchAll(/```json\r?\n([\s\S]*?)\r?\n```/gu), (match) => chatRecord(JSON.parse(match[1] ?? "")));
     expect(examples).toHaveLength(2);
     const command = validate(examples[0] ?? {});
     expect(command).toMatchObject({ activate: true, notifyOrigin: true });
