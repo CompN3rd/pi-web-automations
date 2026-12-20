@@ -30,6 +30,10 @@ try {
   const plugin = (await import(pathToFileURL(join(root, manifest.piWeb.plugins[0].serverModule)).href)).default;
   const companion = (await import(pathToFileURL(join(root, manifest.pi.extensions[0])).href)).default;
   if (plugin.apiVersion !== 5 || plugin.name !== "Automations" || typeof companion !== "function") throw new Error("Packaged plugin/companion entries failed to load");
+  // Both installed entry points must be the exact bundles exercised by validate-prompt.
+  for (const entry of [manifest.pi.extensions[0], "dist/chat-tool.js"]) {
+    assert.deepEqual(await readFile(join(root, entry)), await readFile(entry), `Installed bundle differs: ${entry}`);
+  }
   const tools = [];
   companion({
     registerTool: (tool) => tools.push(tool),

@@ -4,6 +4,10 @@ Durable, machine-local event watches and scheduled Pi jobs with a workspace pane
 
 **Cooperative scheduler, built on upstream's user-owned session contract.** The current checkout requires Node.js **22.19+**, PI WEB **`^1.202612.4`** (browser and server API v5), and Pi coding agent **`^1.4.0`**. Older hosts and Pi 0.x/2.x are unsupported.
 
+## 0.6.1: hosted ACP workspace fix
+
+The companion now adds its discovery hint as a named prompt section, preserving Pi's structured workspace for hosted ACP requests. See the [0.6.1 release notes](docs/releases/0.6.1.md).
+
 ## 0.6.0: generic watches and optional tests
 
 Ask **“When the export finishes, tell me in this session”** or **“Whenever the stable release changes, start a new session to check compatibility.”** The agent configures a trusted executable probe or public HTTPS JSON check. Only a match dispatches the saved prompt. No inbound listener, model turn or automation session is needed to check. See [Watch setup, examples and security](docs/watches.md).

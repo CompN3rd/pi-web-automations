@@ -36,9 +36,11 @@ export function registerAutomationChatTool(pi: Pick<ExtensionAPI, "on" | "events
   let pendingToken: string | undefined;
   // Deferred tool definitions are not initially model-visible. Keep only discovery
   // guidance in the prompt; the full operation schema is loaded on demand.
-  pi.on("before_agent_start", (event) => ({
-    systemPrompt: event.systemPrompt + "\nFor durable scheduled jobs or event watches, discover the deferred automations tool with tool_search. It lists exact registered workspace targets, saves drafts, and activates schedules or watches without mandatory tests on this session's hosting machine. Do not inspect databases or load skills as a fallback.",
-  }));
+  const automationHint = "For durable scheduled jobs or event watches, discover the deferred automations tool with tool_search. It lists exact registered workspace targets, saves drafts, and activates schedules or watches without mandatory tests on this session's hosting machine. Do not inspect databases or load skills as a fallback.";
+  pi.on("before_agent_start", (event) => {
+    // Returning systemPrompt flattens Pi's provider request and drops structured cwd.
+    event.systemPromptOptions.sections["pi_web_automations"] = automationHint;
+  });
   pi.registerTool({
     name: "automations",
     label: "Automations",
