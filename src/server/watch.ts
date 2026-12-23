@@ -14,7 +14,9 @@ function commandProbe(source: { command: string; args: string[] }, cwd: string, 
   if (!isAbsolute(source.command)) return Promise.reject(new Error("Probe must be absolute on this host"));
   return new Promise((resolve, reject) => {
     const child = spawn(source.command, source.args, {
-      cwd, shell: false, detached: true, stdio: ["pipe", "pipe", "ignore"],
+      cwd, shell: false, stdio: ["pipe", "pipe", "ignore"],
+      // Only POSIX needs a separate process group for timeout cleanup.
+      detached: process.platform !== "win32", windowsHide: true,
       env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: process.env["HOME"], XDG_CONFIG_HOME: process.env["XDG_CONFIG_HOME"] },
     });
     const kill = () => {

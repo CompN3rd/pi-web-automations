@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { describe, expect, it, vi } from "vitest";
 import { parseWatch, type WatchTrigger } from "./browser/watch.js";
 import { evaluateWatch, observeWatch } from "./server/watch.js";
 import { validateAutomationTrigger } from "./server/automation-schedule.js";
+
+vi.mock("node:child_process", { spy: true });
 
 const base: WatchTrigger = { type: "watch", intervalMs: 60_000, match: "equals", equals: true, source: { command: "/bin/echo", args: [] } };
 const now = "2026-07-24T12:00:00.000Z";
@@ -38,6 +41,15 @@ describe("Watch conditions", () => {
     expect(() => validateAutomationTrigger({ ...base, expiresAt: now }, new Date(now))).toThrow();
     const local = parseWatch({ ...base, source: { url: "https://127.0.0.1/" } });
     await expect(observeWatch(local, process.cwd(), undefined, AbortSignal.timeout(1000))).rejects.toThrow("public HTTPS");
+  });
+
+  it("hides probe windows and creates a separate process group only on POSIX", async () => {
+    const source = { command: process.execPath, args: ["-e", 'console.log(JSON.stringify({ value: true }))'] };
+    await observeWatch({ ...base, source }, process.cwd(), undefined, AbortSignal.timeout(5000));
+    expect(spawn).toHaveBeenCalledWith(source.command, source.args, expect.objectContaining({
+      windowsHide: true,
+      detached: process.platform !== "win32",
+    }));
   });
 
   it("bounds executable output and aborts a blocked probe", async () => {
