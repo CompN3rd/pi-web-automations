@@ -1,4 +1,5 @@
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -49,7 +50,7 @@ async function tick(at: number) {
 }
 beforeEach(() => {
   elapsed = 0;
-  root = mkdtempSync(join(process.cwd(), ".scheduler-qa-"));
+  root = mkdtempSync(join(tmpdir(), "pi-web-scheduler-qa-"));
   vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 });
 afterEach(async () => {
@@ -63,7 +64,7 @@ afterEach(async () => {
 });
 
 describe("release QA: scheduler and durable observations", () => {
-  it("upgrades a synthetic v2 archive and history to v3 exactly once and refuses v4", () => {
+  it("upgrades a synthetic v2 archive and history to v4 exactly once and refuses v5", () => {
     const path = join(root, "v2.db");
     copyFileSync("src/fixtures/legacy-0.1.2.sqlite", path);
     const seed = new DatabaseSync(path);
@@ -77,17 +78,18 @@ describe("release QA: scheduler and durable observations", () => {
       try {
         expect(store.getDefinition("legacy-completed")).toMatchObject({ archivedAt: iso(0), enabled: false, testedRevision: 1 });
         expect(store.getDefinition("legacy-completed")?.watchState).toBeUndefined();
+        expect(store.diagnostics("legacy-completed")).toEqual({ history: [] });
         expect(store.getRun("legacy-run")).toMatchObject({ status: "completed", usage: { estimatedCostMicros: 123 }, attempt: { id: "legacy-attempt" } });
       } finally { store.close(); }
     }
     const db = new DatabaseSync(path);
     try {
-      expect(db.prepare("SELECT version FROM automation_schema ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+      expect(db.prepare("SELECT version FROM automation_schema ORDER BY version").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
       expect(db.prepare("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
       expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-      db.exec("INSERT INTO automation_schema VALUES (4, datetime('now'))");
+      db.exec("INSERT INTO automation_schema VALUES (5, datetime('now'))");
     } finally { db.close(); }
-    expect(() => new AutomationStore(path)).toThrow("Unsupported automations database schema: 4");
+    expect(() => new AutomationStore(path)).toThrow("Unsupported automations database schema: 5");
   });
 
   it("passes a persisted watermark through real probe stdin across pause, archive, restore, reopen and prompt edit", async () => {
@@ -101,23 +103,26 @@ describe("release QA: scheduler and durable observations", () => {
     await vi.waitFor(() => { expect(first.service.inspect(id, scope).watchState?.cursor).toBe("baseline"); });
     expect(first.runner.create).not.toHaveBeenCalled();
     first.service.update(id, { ...scope, enabled: false, expectedRevision: 1 });
-    first.service.setArchived(id, scope, 1, true);
+    first.service.setArchived(id, scope, 2, true);
     await first.service.stop();
     first.service.dispose();
     const second = fixture(path);
     second.service.start();
-    expect(second.service.setArchived(id, scope, 2, false)).toMatchObject({ enabled: false, watchState: { cursor: "baseline" } });
+    expect(second.service.setArchived(id, scope, 3, false)).toMatchObject({ enabled: false, watchState: { cursor: "baseline" } });
     await tick(2 * minute);
     expect(second.runner.authorizeWatch).not.toHaveBeenCalled();
-    const saved = second.service.update(id, { ...scope, expectedRevision: 3, enabled: true, prompt: "revised action" });
+    const saved = second.service.update(id, { ...scope, expectedRevision: 4, enabled: true, prompt: "revised action" });
     expect(saved.testedRevision).toBeUndefined();
     await tick(2 * minute);
-    await vi.waitFor(() => { expect(second.service.listRuns(scope)).toMatchObject([{ prompt: "revised action", status: "completed", automationRevision: 4 }]); });
+    await vi.waitFor(() => { expect(second.service.listRuns(scope)).toMatchObject([{ prompt: "revised action", status: "completed", automationRevision: 5 }]); });
     expect(second.service.inspect(id, scope).watchState?.cursor).toBe("event-1");
     await tick(3 * minute);
     await vi.waitFor(() => { expect(second.service.inspect(id, scope).watchState?.checkedAt).toBe(iso(3 * minute)); });
     expect(second.runner.create).toHaveBeenCalledTimes(1);
-    const replaced = second.service.update(id, { ...scope, expectedRevision: 4, trigger: watch({ intervalMs: 120000 }) });
+    expect(second.service.inspect(id, scope).diagnostics?.history.map((event) => event.reason)).toEqual([
+      "edited_enabled", "restored", "archived", "paused", "activated",
+    ]);
+    const replaced = second.service.update(id, { ...scope, expectedRevision: 5, trigger: watch({ intervalMs: 120000 }) });
     expect(replaced.watchState).toBeUndefined();
     expect(replaced.enabled).toBe(false);
     expect(replaced.nextRunAt).toBeUndefined();
@@ -184,6 +189,27 @@ describe("release QA: scheduler and durable observations", () => {
     expect(log.error).not.toHaveBeenCalled();
   });
 
+  it("rejects reconciliation while a probe is still pending after a manual safety pause", async () => {
+    const pending = gate<unknown>();
+    vi.spyOn(probes, "observeWatch").mockReturnValueOnce(pending.promise);
+    const { service, runner } = fixture();
+    runner.run.mockRejectedValueOnce(new Error("disconnected"));
+    const { id } = service.create(scope, draft(watch()), true);
+    service.start();
+    await tick(0);
+    const { id: runId } = service.runNow(id, scope, 1);
+    await tick(1_000);
+    const paused = service.inspect(id, scope);
+    expect(paused.diagnostics?.blocker?.runId).toBe(runId);
+    expect(paused.diagnostics?.activeRunId).toBeUndefined();
+    expect(() => service.reconcile(id, scope, 1, runId)).toThrow("probe");
+    pending.resolve({ value: true, cursor: "late" });
+    await tick(2_000);
+    expect(service.inspect(id, scope)).toEqual(paused);
+    expect(service.reconcile(id, scope, 1, runId, paused.diagnostics?.blocker?.sessionId)).toMatchObject({ enabled: false, revision: 2 });
+    expect(service.listRuns(scope)).toHaveLength(1);
+  });
+
   it("prevents a racing check from consuming a manual action's scheduled match", async () => {
     const check = gate<unknown>();
     const manual = gate<AutomationUsageSnapshot>();
@@ -203,6 +229,9 @@ describe("release QA: scheduler and durable observations", () => {
     await tick(2000);
     expect(service.listRuns(scope)).toMatchObject([{ source: "scheduled", status: "completed" }, { source: "manual", status: "completed" }]);
     expect(service.inspect(id, scope)).toMatchObject({ enabled: false, watchState: { cursor: "one", triggeredAt: iso(2000) } });
+    expect(service.inspect(id, scope).diagnostics?.history[0]).toEqual({
+      at: iso(2000), source: "scheduler", reason: "watch_triggered", revision: 1, runId: service.listRuns(scope)[0]?.id,
+    });
   });
 
   it("caps concurrent checks at four, does not re-enter in-flight checks and drains remaining definitions", async () => {
@@ -235,12 +264,76 @@ describe("release QA: scheduler and durable observations", () => {
     pending.resolve({ value: true, cursor: "late" });
     await tick(5000);
     for (const item of service.list(scope)) {
-      expect(item).toMatchObject({ enabled: false, watchState: { error: "Expired" } });
+      expect(item).toMatchObject({ enabled: false, updatedAt: iso(5000), watchState: { error: "Expired" } });
+      expect(item.diagnostics?.history[0]).toEqual({ at: iso(5000), source: "scheduler", reason: "watch_expired", revision: 1 });
       expect(item.nextRunAt).toBeUndefined();
     }
     expect(service.listRuns(scope)).toHaveLength(0);
     expect(observe).toHaveBeenCalledTimes(2);
     expect(() => service.update(id, { ...scope, expectedRevision: 1, enabled: true })).toThrow("future");
+  });
+
+  it.each(["before", "after"])("does not submit a prompt if recovery reconciles %s the running transition", async (when) => {
+    const path = join(root, "lost-attempt.db");
+    const first = fixture(path);
+    const second = fixture(path);
+    const { id } = first.service.create(scope, draft({ type: "manual" }));
+    const markRunning = first.store.markRunRunning.bind(first.store);
+    const release = vi.spyOn(first.runner, "release");
+    vi.spyOn(first.store, "markRunRunning").mockImplementationOnce((runId, input) => {
+      const transitioned = when === "after" ? markRunning(runId, input) : undefined;
+      second.store.recoverInterruptedRuns(iso(1));
+      second.service.reconcile(id, scope, 1, runId, second.store.diagnostics(id).blocker?.sessionId);
+      return when === "before" ? markRunning(runId, input) : transitioned;
+    });
+    const original = first.service.runNow(id, scope, 1);
+    await tick(1_000);
+    expect(second.store.getRun(original.id)).toMatchObject({ status: "unknown", reason: "daemon_restart" });
+    const ready = second.service.inspect(id, scope);
+    expect(ready).toMatchObject({ enabled: false, revision: 2 });
+    expect(ready.diagnostics?.blocker).toBeUndefined();
+    expect(first.runner.run).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(second.store.createManualRun(ready, "replacement", iso(1_000)).status).toBe("queued");
+  });
+
+  it("rechecks the origin attempt immediately before delivery and never archives the verification target", async () => {
+    const path = join(root, "lost-notice.db");
+    const first = fixture(path);
+    const second = fixture(path);
+    const ready = gate<undefined>();
+    const submit = vi.fn();
+    const notifyOrigin = vi.fn(async (_scope: unknown, _id: string, _prompt: string, canSend: () => boolean) => {
+      await ready.promise;
+      if (canSend()) submit();
+    });
+    Object.assign(first.runner, { notifyOrigin });
+    const { id } = first.service.create(scope, draft(watch({ originSessionId: "saved-origin" })));
+    const run = first.service.runNow(id, scope, 1);
+    expect(notifyOrigin).toHaveBeenCalledOnce();
+    second.store.recoverInterruptedRuns(iso(1));
+    expect(second.service.inspect(id, scope).diagnostics?.blocker).toMatchObject({ runId: run.id, sessionId: "saved-origin" });
+    expect(second.store.getRun(run.id)?.sessionId).toBeUndefined();
+    expect(second.store.sessionArchivePage(id, scope.projectId, scope.workspaceId)).toEqual([]);
+    second.service.reconcile(id, scope, 1, run.id, "saved-origin");
+    ready.resolve(undefined);
+    await tick(1_000);
+    expect(submit).not.toHaveBeenCalled();
+    expect(second.store.getRun(run.id)?.status).toBe("unknown");
+  });
+
+  it("uses the frozen origin, not the current trigger, and refuses conflicting session evidence", () => {
+    const { service, store } = fixture();
+    const saved = service.create(scope, draft(watch({ originSessionId: "saved-origin" })));
+    store.createManualRun(saved, "notice", iso(0));
+    store.markRunStarting("notice", "attempt", iso(0));
+    store.recordSession("notice", "other-session");
+    store.recoverInterruptedRuns(iso(1));
+    store.replaceDefinition({ ...saved, revision: 2, trigger: { type: "manual" } }, 1);
+    const before = service.inspect(saved.id, scope);
+    expect(before.diagnostics?.blocker).toEqual({ runId: "notice", reason: "daemon_restart", ambiguousSession: true, at: iso(1) });
+    expect(() => service.reconcile(saved.id, scope, 2, "notice")).toThrow("ambiguous session");
+    expect(service.inspect(saved.id, scope)).toEqual(before);
   });
 
   it("drains a durably queued paused watch once after reopen and fences interrupted work", async () => {
@@ -267,6 +360,18 @@ describe("release QA: scheduler and durable observations", () => {
     }
   });
 
+  it("records a consumed one-shot once with its queued run", async () => {
+    const { service } = fixture();
+    const { id } = service.create(scope, draft({ type: "once", at: iso(5000) }), true);
+    service.start();
+    await tick(5000);
+    await tick(minute);
+    expect(service.inspect(id, scope).diagnostics?.history).toEqual([
+      { at: iso(5000), source: "scheduler", reason: "once_consumed", revision: 1, runId: service.listRuns(scope)[0]?.id },
+      { at: iso(0), source: "operator", reason: "activated", revision: 1 },
+    ]);
+  });
+
   it("coalesces an untested active interval after downtime without waking a disabled schedule", async () => {
     const { service, runner } = fixture();
     const trigger = { type: "interval", intervalMs: minute } as const;
@@ -276,6 +381,7 @@ describe("release QA: scheduler and durable observations", () => {
     service.start();
     await tick(elapsed);
     expect(service.inspect(id, scope).nextRunAt).toBe(iso(11 * minute));
+    expect(service.inspect(id, scope).diagnostics?.history.map((event) => event.reason)).toEqual(["activated"]);
     expect(service.inspect(id, scope).testedRevision).toBeUndefined();
     expect(service.listRuns(scope)).toMatchObject([{ automationId: id, status: "completed", scheduledFor: iso(minute) }]);
     expect(runner.create).toHaveBeenCalledTimes(1);

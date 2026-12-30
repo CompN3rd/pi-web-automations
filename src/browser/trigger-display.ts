@@ -6,6 +6,8 @@ import type { WatchTrigger } from "./watch.js";
 
 export function automationStatus(definition: AutomationDefinition): string {
   const { archivedAt, trigger, enabled, watchState } = definition;
+  if (definition.diagnostics?.blocker !== undefined) return "Blocked";
+  if (definition.diagnostics?.activeRunId !== undefined) return "Active";
   if (archivedAt !== undefined) return "Archived";
   if (trigger.type !== "watch") return enabled ? "Enabled" : "Paused";
   if (enabled) return watchState?.error === undefined ? "Watching" : "Check failed";

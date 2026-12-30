@@ -103,6 +103,190 @@ describe("standalone Automations browser plugin", () => {
     } finally { render(null, container); }
   });
 
+  it("prioritizes the exact blocker over recent activity, requires explicit attestation and ignores reconciled unknown history", async () => {
+    const at = "2026-01-03T00:01:00Z";
+    const blocker = { runId: "outside-preview", sessionId: "session & 2", reason: "execution_unconfirmed", at };
+    const history = [{ at, reason: "paused", source: "chat", revision: 1 }];
+    let current = fixedDefinition({ diagnostics: { history, blocker } });
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>((operation) => {
+      if (operation === "manage") {
+        current = fixedDefinition({ diagnostics: { history: [{ ...history[0], reason: "reconciled" }] } });
+        return Promise.resolve(managementSuccess);
+      }
+      return Promise.resolve(successSnapshot([current], [{ ...runSummary("old"), status: "unknown", sessionId: "unrelated" }], true));
+    });
+    const { container, redraw, button } = await mountPanel(backend);
+    try {
+      expect(container.querySelector(".definition-card .exact-id")?.textContent).toBe("created");
+      expect(container.querySelector(".trigger-line .check-warning")?.textContent).toBe("Blocked");
+      expect(container.querySelector(".definition-card .status")?.textContent).toBe("Blocked");
+      const diagnostics = container.querySelector(".diagnostics");
+      expect(diagnostics?.textContent).toContain("outside-preview");
+      expect(diagnostics?.textContent).toContain("does not stop work or resume scheduling");
+      expect(diagnostics?.textContent).toContain("duplicate");
+      expect(diagnostics?.querySelector("li")?.textContent).toContain("Paused by operator · chat");
+      expect(diagnostics?.querySelector("time")?.getAttribute("datetime")).toBe(at);
+      const link = diagnostics?.querySelector<HTMLAnchorElement>("a");
+      expect(Object.fromEntries(new URL(link?.href ?? "").searchParams)).toEqual({ machine: "local", project: "project-1", workspace: "workspace-1", session: blocker.sessionId });
+      for (const action of ["Run now / test", "Enable", "Archive", "Delete", "Reconcile"]) expect(button(action).disabled).toBe(true);
+      expect(button("Edit").disabled).toBe(false);
+      const checkbox = diagnostics?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      if (!checkbox) throw new Error("Missing attestation");
+      expect(checkbox.checked).toBe(false);
+      checkbox.checked = true; checkbox.dispatchEvent(new Event("change", { bubbles: true })); await redraw();
+      expect(backend.mock.calls.some(([op]) => op === "manage")).toBe(false);
+      expect(button("Reconcile").disabled).toBe(false);
+      button("Reconcile").focus(); button("Reconcile").click(); await redraw(); await redraw();
+      expect(document.activeElement).toBe(container.querySelector('[data-detail-tab="overview"]'));
+      expect(backend).toHaveBeenCalledWith("manage", { action: "reconcile", automationId: "created", expectedRevision: 1, runId: blocker.runId, confirmStopped: true });
+      expect(container.querySelector(".definition-card .status")?.textContent).toBe("Paused");
+      expect(container.querySelector(".diagnostics")?.textContent).toContain("Operator confirmed work stopped");
+      expect(container.querySelector(".diagnostics input")).toBeNull();
+      expect(button("Delete").disabled).toBe(false);
+      expect(button("Enable").disabled).toBe(false);
+      current = fixedDefinition({ enabled: true, diagnostics: { history, blocker: { at, runId: "other" } } });
+      button("Refresh").click(); await redraw();
+      expect(button("Pause").disabled).toBe(false);
+      expect(container.querySelector(".diagnostics a")).toBeNull();
+      expect(container.querySelector<HTMLInputElement>(".diagnostics input")?.disabled).toBe(true);
+      expect(container.textContent).toContain("Pause scheduling before reconciling");
+      current = fixedDefinition({ diagnostics: { history, blocker: { ...blocker, ambiguousSession: true } } });
+      button("Refresh").click(); await redraw();
+      expect(container.querySelector(".diagnostics a")).toBeNull();
+      expect(container.textContent).toContain("Conflicting session identities");
+      expect(container.querySelector<HTMLInputElement>(".diagnostics input")?.disabled).toBe(true);
+      expect(button("Reconcile").disabled).toBe(true);
+      current = fixedDefinition({ diagnostics: { history, blocker, activeRunId: "active-outside-preview" } });
+      button("Refresh").click(); await redraw();
+      expect(container.querySelector(".definition-card .status")?.textContent).toBe("Blocked");
+      expect(container.querySelector<HTMLInputElement>(".diagnostics input")?.disabled).toBe(true);
+      expect(button("Cancel").disabled).toBe(false);
+      button("Cancel").click(); await redraw();
+      expect(backend).toHaveBeenCalledWith("manage", { action: "cancel", automationId: "created", runId: "active-outside-preview" });
+    } finally { render(null, container); }
+  });
+
+  it("keeps one Cancel control when the active run falls below the five Overview rows", async () => {
+    const active = { ...runSummary("running-6th"), status: "running" };
+    const skipped = Array.from({ length: 5 }, (_, i) => ({ ...runSummary(`skip-${String(i)}`), status: "skipped", queuedAt: "2026-01-02T00:00:00Z" }));
+    const current = fixedDefinition({ diagnostics: { history: [], activeRunId: active.id } });
+    const backend = vi.fn((operation: string) => Promise.resolve(operation === "manage" ? managementSuccess : successSnapshot([current], [active, ...skipped])));
+    const { container, redraw, button } = await mountPanel(backend);
+    try {
+      expect(container.querySelectorAll(".recent-run")).toHaveLength(5);
+      expect(container.querySelector(".diagnostics")?.textContent).toContain(active.id);
+      expect(container.querySelector(".recent-run button")).toBeNull();
+      button("Cancel").click(); await redraw();
+      expect(backend).toHaveBeenCalledWith("manage", { action: "cancel", automationId: "created", runId: active.id });
+      skipped.pop();
+      button("Refresh").click(); await redraw();
+      expect(container.querySelector(".diagnostics button")).toBeNull();
+      expect(container.querySelector(".recent-run button")?.textContent).toBe("Cancel");
+    } finally { render(null, container); }
+  });
+
+  it("clears the off-preview status refresh error after successful polling", async () => {
+    let reads = 0;
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>((operation) => {
+      if (operation === "snapshot") return Promise.resolve(successSnapshot([fixedDefinition()], [], true));
+      if (++reads === 2) return Promise.reject(new Error("Status unavailable"));
+      return Promise.resolve({ contractVersion: 1, ok: true, value: { runs: [{ ...runSummary("older"), status: reads === 1 ? "running" : "completed" }] } });
+    });
+    const { container, redraw, button } = await mountPanel(backend);
+    try {
+      button("Runs").click(); await redraw();
+      button("Load older history").click(); await redraw();
+      button("Refresh").click(); await redraw();
+      expect(container.querySelector(".runs [role=alert]")?.textContent).toContain("Status unavailable");
+      expect(container.querySelector(".runs")?.textContent).not.toContain("All retained history loaded");
+      button("Refresh").click(); await redraw();
+      expect(container.querySelector(".runs [role=alert]")).toBeNull();
+      expect(container.querySelector(".runs .run-status")?.textContent).toBe("completed");
+      expect(container.querySelector(".runs")?.textContent).toContain("All retained history loaded");
+    } finally { render(null, container); }
+  });
+
+  it("pages a selected automation absent from the workspace preview, without polluting workspace activity", async () => {
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>((operation, input) => {
+      if (operation !== "history") return Promise.resolve(successSnapshot([fixedDefinition()], [], true));
+      const page = chatRecord(input)["beforeRunId"] === undefined ? { runs: [runSummary("first")], nextBeforeRunId: "first" } : { runs: [runSummary("older")] };
+      return Promise.resolve({ contractVersion: 1, ok: true, value: page });
+    });
+    const { container, redraw, button } = await mountPanel(backend);
+    try {
+      expect(container.textContent).not.toContain("No runs yet");
+      button("Runs").click(); await redraw();
+      expect(container.querySelector(".runs")?.textContent).toContain("workspace preview");
+      button("Load older history").click(); await redraw();
+      expect(backend).toHaveBeenCalledWith("history", { contractVersion: 1, automationId: "created" }, { signal: signalMatcher });
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
+      button("Load older history").focus(); button("Load older history").click(); await redraw();
+      expect(document.activeElement).toBe(container.querySelector('[data-detail-tab="runs"]'));
+      expect(backend).toHaveBeenCalledWith("history", { contractVersion: 1, automationId: "created", beforeRunId: "first" }, { signal: signalMatcher });
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(2);
+      expect(container.textContent).not.toContain("Load older history");
+      button("Workspace activity").click(); await redraw();
+      expect(container.querySelectorAll("tbody tr")).toHaveLength(0);
+      expect(container.textContent).not.toContain("Load older history");
+    } finally { render(null, container); }
+  });
+
+  it("keeps target IDs visible on errors and allows returning to the current workspace after partial discovery", async () => {
+    const backend = vi.fn((operation: string) => operation === "manage" ? Promise.resolve(managementSuccess) : Promise.reject(new Error("Offline")));
+    const { container, redraw, button } = await mountPanel(backend, (context) => {
+      vi.spyOn(context.catalog.workspaces, "list").mockRejectedValueOnce(new Error("Denied"));
+    });
+    try {
+      expect(container.textContent).toContain("Offline");
+      expect([...container.querySelectorAll(".automations-toolbar .exact-id")].map((node) => node.textContent)).toEqual(["project-1", "workspace-1"]);
+      button("New automation").click(); await redraw(); await redraw();
+      expect(container.textContent).toContain("Partial target list");
+      const select = container.querySelector<HTMLSelectElement>(".automation-editor select");
+      if (!select) throw new Error("Missing workspace selector");
+      expect(select.options.length).toBe(2);
+      for (const pair of [["project-empty", "workspace-empty"], ["project-1", "workspace-1"]]) {
+        select.value = JSON.stringify(pair);
+        select.dispatchEvent(new Event("change", { bubbles: true })); await redraw();
+        expect(select.value).toBe(JSON.stringify(pair));
+      }
+    } finally { render(null, container); }
+  });
+
+  it("preserves the live workspace selection when a retry inserts an earlier target and refuses a mismatched submission", async () => {
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>((operation) => Promise.resolve(operation === "manage" ? managementSuccess : successSnapshot()));
+    const { container, redraw, button } = await mountPanel(backend, (context) => {
+      vi.spyOn(context.catalog.projects, "list").mockResolvedValue(["A", "B", "C"].map((id) => ({ id, name: id, path: "/repo" })));
+      vi.spyOn(context.catalog.workspaces, "list").mockRejectedValueOnce(new Error("A unavailable")).mockImplementation((id) =>
+        Promise.resolve([{ id: `workspace-${id}`, projectId: id, path: "/repo", label: id, isMain: true }]));
+    });
+    try {
+      button("New automation").click(); await redraw(); await redraw();
+      const select = container.querySelector<HTMLSelectElement>('select[name="target"]');
+      const form = container.querySelector<HTMLFormElement>("form");
+      if (!select || !form) throw new Error("Missing editor");
+      expect(select.value).toBe(JSON.stringify(["project-1", "workspace-1"]));
+      for (const field of form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input[maxlength='120'], textarea")) {
+        field.value = "Draft"; field.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      for (const id of ["C", "B"]) {
+        select.value = JSON.stringify([id, `workspace-${id}`]);
+        select.dispatchEvent(new Event("change", { bubbles: true })); await redraw();
+      }
+      button("Retry discovery").click(); await redraw(); await redraw();
+      const chosen = JSON.stringify(["B", "workspace-B"]);
+      expect(select.options[1]?.value).toBe(JSON.stringify(["A", "workspace-A"]));
+      expect(select.value).toBe(chosen);
+      select.value = JSON.stringify(["A", "workspace-A"]);
+      form.requestSubmit(); await redraw();
+      expect(container.textContent).toContain("Target workspace changed");
+      expect(backend.mock.calls.some(([operation]) => operation === "manage")).toBe(false);
+      select.value = chosen;
+      select.dispatchEvent(new Event("change", { bubbles: true })); await redraw();
+      form.requestSubmit(); await redraw();
+      expect(backend).toHaveBeenCalledWith("manage", expect.objectContaining({ action: "create", projectId: "B", workspaceId: "workspace-B" }));
+    } finally { render(null, container); }
+  });
+
   it("groups days in automation columns and aligns simultaneous runs vertically", async () => {
     const activation = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal });
     const panel = activation.contributions.workspacePanels?.[0];
@@ -341,6 +525,7 @@ describe("standalone Automations browser plugin", () => {
       expect(container.contains(history)).toBe(false);
       expect(document.activeElement).toBe(container.querySelector('[data-detail-tab="runs"]'));
       expect(document.activeElement?.getAttribute("aria-pressed")).toBe("true");
+      expect(container.textContent).not.toContain("Load older history");
       for (const action of ["archive", "delete"]) {
         const opener = container.querySelector<HTMLButtonElement>(`[data-lifecycle-action="${action}"]`);
         if (!opener) throw new Error("Missing lifecycle button");
@@ -391,7 +576,7 @@ describe("standalone Automations browser plugin", () => {
     try {
       await redraw(); await redraw();
       [...container.querySelectorAll("button")].find((button) => button.textContent.trim() === "New automation")?.click();
-      await redraw();
+      await redraw(); await redraw();
       await change("Target workspace", JSON.stringify(["project-empty", "workspace-empty"]));
       await change("Name", "Fixed job"); await change("Prompt", "Review");
       await change("Thinking", "fixed:high"); await change("Model policy", "fixed");
@@ -435,7 +620,7 @@ describe("standalone Automations browser plugin", () => {
     const checkedAt = "2026-03-14T09:00:00Z";
     const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>().mockResolvedValue(successSnapshot([
       fixedDefinition(), fixedDefinition({ id: "daily", trigger: { type: "interval", intervalMs: 60000 } }),
-      fixedDefinition({ id: "done", name: "Ready", trigger, watchState: { checkedAt, failures: 0, triggeredAt: checkedAt } }),
+      fixedDefinition({ id: "done", name: "All ready", trigger, watchState: { checkedAt, failures: 0, triggeredAt: checkedAt } }),
       fixedDefinition({ id: "paused", trigger, watchState: { checkedAt, failures: 0 } }),
       fixedDefinition({ id: "broken", enabled: true, trigger, watchState: { checkedAt, failures: 1, error: "Timeout" } }),
     ]));
@@ -505,7 +690,7 @@ describe("standalone Automations browser plugin", () => {
       container.querySelector<HTMLButtonElement>(".automation-list-item")?.click();
       expect(patch).toHaveBeenLastCalledWith({ automation: "created", view: null, tab: null });
       expect(set).not.toHaveBeenCalled();
-      expect(backend).toHaveBeenCalledExactlyOnceWith("snapshot", { contractVersion: 1, limit: 200 });
+      expect(backend).toHaveBeenCalledExactlyOnceWith("snapshot", { contractVersion: 1, compact: true }, { signal: signalMatcher });
     } finally { render(null, container); }
   });
   it("shows its workspace panel only with a paired backend and requests host renders", async () => {
@@ -527,10 +712,11 @@ describe("standalone Automations browser plugin", () => {
     await settle();
     render(panel.render(paired), container);
 
-    expect(backend).toHaveBeenCalledWith("snapshot", { contractVersion: 1, limit: 200 });
+    expect(backend).toHaveBeenCalledWith("snapshot", { contractVersion: 1, compact: true }, { signal: signalMatcher });
     expect(requestRender).toHaveBeenCalled();
     expect(container.textContent).toContain("Automations");
     expect(container.textContent).toContain("No current automations");
+    expect([...container.querySelectorAll(".automations-toolbar .exact-id")].map((node) => node.textContent)).toEqual(["project-1", "workspace-1"]);
     container.querySelector<HTMLButtonElement>(".activity-link")?.click(); render(panel.render(paired), container);
     expect(container.textContent).toContain("Recent runs");
     expect(container.querySelectorAll("button").length).toBeGreaterThan(0);
@@ -538,6 +724,29 @@ describe("standalone Automations browser plugin", () => {
     render(null, container);
   });
 });
+
+async function mountPanel(request: (operation: string, input: JsonValue) => Promise<JsonValue>, configure?: (context: WorkspacePanelContextV5) => void) {
+  const panel = plugin.activate({ apiVersion: 5, pluginId: "automations", runtimePluginId: "automations", html, svg, signal: new AbortController().signal, lifetimeSignal: new AbortController().signal }).contributions.workspacePanels?.[0];
+  if (!panel) throw new Error("Expected Automations panel");
+  const context = panelContext(request);
+  configure?.(context);
+  const container = document.createElement("div"); document.body.append(container);
+  const redraw = async () => { await settle(); render(panel.render(context), container); };
+  const button = (label: string) => {
+    const match = [...container.querySelectorAll("button")].find((item) => item.textContent.trim() === label);
+    if (!match) throw new Error(`Missing ${label}`);
+    return match;
+  };
+  await redraw(); await redraw();
+  return { container, redraw, button };
+}
+
+function runSummary(id: string) {
+  return { id, automationId: "created", automationRevision: 1, automationName: "Fixed job",
+    projectId: "project-1", workspaceId: "workspace-1", workspacePath: "/repo", source: "manual",
+    scheduledFor: "2026-01-01T00:00:00Z", queuedAt: "2026-01-01T00:00:00Z", status: "completed",
+    configuredModel: { mode: "default" }, configuredThinking: { mode: "default" }, timeoutMs: 600000 };
+}
 
 function panelContext(request: ((operation: string, input: JsonValue) => Promise<JsonValue>) | undefined, requestRender = vi.fn()): WorkspacePanelContextV5 {
   const unused = (): Promise<never> => Promise.reject(new Error("not used"));
@@ -565,17 +774,17 @@ function fixedDefinition(patch: Record<string, JsonValue> = {}): JsonValue {
   };
 }
 
-function successSnapshot(definitions: JsonValue[] = [], runs: JsonValue[] = []): JsonValue {
+function successSnapshot(definitions: JsonValue[] = [], runs: JsonValue[] = [], historyTruncated?: boolean): JsonValue {
   return {
     contractVersion: 1,
     ok: true,
     value: {
-      definitions, runs, models: [], thinkingLevels: ["off", "low", "medium", "high"],
+      definitions, runs, ...(historyTruncated === undefined ? {} : { historyTruncated }), models: [], thinkingLevels: ["off", "low", "medium", "high"],
       defaultTimeoutMs: 600_000, minTimeoutMs: 60_000, maxTimeoutMs: 86_400_000, generatedAt: "2026-01-01T00:00:00.000Z",
     },
   };
 }
 
 async function settle(): Promise<void> {
-  await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+  for (let turn = 0; turn < 8; turn++) await Promise.resolve();
 }

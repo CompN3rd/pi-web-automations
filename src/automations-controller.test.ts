@@ -228,6 +228,62 @@ describe("AutomationsController", () => {
     controller.disconnect(target.value);
   });
 
+  it("publishes sorted compact snapshot pages atomically, retaining first-page metadata and rejecting stalled cursors", async () => {
+    const first = { ...definition, id: "a", name: "zebra" };
+    const second = { ...definition, id: "b", name: "Alpha" };
+    let release: ((response: JsonValue) => void) | undefined;
+    const backend = vi.fn((_: string, input: JsonValue) => chatRecord(input)["afterId"] === undefined
+      ? Promise.resolve(success({ ...snapshot([run]), definitions: [first], nextAfterId: first.id, historyTruncated: true }))
+      : new Promise<JsonValue>((resolve) => { release = resolve; }));
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target);
+    const pending = controller.refresh(target);
+    await flushMicrotasks();
+    expect(backend).toHaveBeenCalledWith("snapshot", { contractVersion: 1, compact: true }, { signal: signalMatcher });
+    expect(backend).toHaveBeenCalledWith("snapshot", { contractVersion: 1, compact: true, afterId: first.id }, { signal: signalMatcher });
+    expect(controller.state(target).snapshot).toBeUndefined();
+    release?.(success({ ...snapshot(), definitions: [second], models: [], historyTruncated: false })); await pending;
+    const loaded = controller.state(target).snapshot;
+    expect(loaded?.definitions.map((item) => item.id)).toEqual([second.id, first.id]);
+    expect(loaded?.runs[0]?.id).toBe(run.id);
+    expect(loaded?.models).toHaveLength(1);
+    expect(loaded?.historyTruncated).toBe(true);
+    expect(loaded?.nextAfterId).toBeUndefined();
+    const stale = controller.refresh(target);
+    await flushMicrotasks();
+    release?.(success({ ...snapshot(), definitions: [first], nextAfterId: first.id })); await stale;
+    expect(controller.state(target).error).toContain("cursor did not advance");
+    expect(controller.state(target).snapshot).toBe(loaded);
+    controller.disconnect(target);
+  });
+
+  it("falls back to the legacy snapshot only for an explicitly unsupported compact field", async () => {
+    const backend = vi.fn<(operation: string, input: JsonValue) => Promise<JsonValue>>()
+      .mockResolvedValueOnce({ contractVersion: 1, ok: false, error: { code: "invalid-input", message: "Unexpected input field: compact" } })
+      .mockResolvedValueOnce(success(snapshot()));
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    expect(backend).toHaveBeenLastCalledWith("snapshot", { contractVersion: 1, limit: 200 }, { signal: signalMatcher });
+    expect(controller.state(target).selectedId).toBe(definition.id);
+    controller.disconnect(target);
+  });
+
+  it("aborts paginated snapshots and does not request another page after disconnect", async () => {
+    let release: ((response: JsonValue) => void) | undefined;
+    const backend = vi.fn<(operation: string, input: JsonValue, options?: { signal?: AbortSignal }) => Promise<JsonValue>>(() => new Promise((resolve) => { release = resolve; }));
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target);
+    const pending = controller.refresh(target);
+    controller.disconnect(target);
+    expect(backend.mock.calls[0]?.[2]?.signal?.aborted).toBe(true);
+    release?.(success({ ...snapshot(), nextAfterId: definition.id })); await pending;
+    expect(backend).toHaveBeenCalledTimes(1);
+    expect(controller.state(target).snapshot).toBeUndefined();
+  });
+
   it("pins initial selection across reordered refreshes and reconciles only when it leaves the view", async () => {
     const second = { ...definition, id: "automation-2", name: "Other review" };
     const archived = { ...definition, id: "archived", archivedAt: "2026-01-02T00:00:00Z" };
@@ -371,6 +427,219 @@ describe("AutomationsController", () => {
     expect(target.requestRender).toHaveBeenCalled();
   });
 
+  it("fences unsafe actions and binds reconciliation to one checked workspace, selection, revision and blocker", async () => {
+    const blocker = { at: run.queuedAt, runId: "outside-preview" };
+    const blocked = { ...definition, diagnostics: { history: [], blocker } };
+    let current: AutomationDefinition = definition;
+    const backend = vi.fn((operation: string) => Promise.resolve(operation === "manage" ? managementSuccess
+      : success({ ...snapshot(), definitions: [current, { ...definition, id: "second" }] })));
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.confirmLifecycle(target, definition, "delete");
+    current = blocked;
+    await controller.refresh(target);
+    await controller.applyLifecycle(target);
+    await controller.runNow(target, definition);
+    await controller.setEnabled(target, definition, true);
+    await controller.setArchived(target, definition, false);
+    await controller.setArchived(target, definition, true, true);
+    await controller.delete(target, definition);
+    await controller.reconcile(target, blocked);
+    controller.attestStopped(target, blocked, true);
+    controller.selectDefinition(target, "second"); controller.selectDefinition(target, definition.id);
+    await controller.reconcile(target, blocked);
+    controller.attestStopped(target, blocked, true);
+    controller.disconnect(target); controller.connect(target); await controller.refresh(target);
+    await controller.reconcile(target, blocked);
+    controller.attestStopped(target, blocked, true);
+    current = { ...blocked, revision: 2 };
+    await controller.refresh(target);
+    await controller.reconcile(target, current);
+    controller.attestStopped(target, current, true);
+    const stale = current;
+    current = { ...current, diagnostics: { history: [], blocker: { ...blocker, runId: "new-blocker" } } };
+    await controller.refresh(target);
+    controller.attestStopped(target, stale, true);
+    await controller.reconcile(target, stale);
+    await controller.reconcile(target, current);
+    expect(backend.mock.calls.filter(([operation]) => operation === "manage")).toHaveLength(0);
+    controller.attestStopped(target, current, true);
+    await controller.reconcile(target, current);
+    await controller.reconcile(target, current);
+    expect(backend.mock.calls.filter(([operation]) => operation === "manage")).toEqual([[
+      "manage", { action: "reconcile", automationId: definition.id, expectedRevision: 2, runId: "new-blocker", confirmStopped: true },
+    ]]);
+    controller.disconnect(target);
+  });
+
+  it("requires a successful snapshot after a failed refresh even when an editor clears the message", async () => {
+    const blocked = { ...definition, diagnostics: { history: [], blocker: { runId: run.id, at: run.queuedAt } } };
+    const backend = vi.fn((operation: string) => Promise.resolve(operation === "manage" ? managementSuccess : success({ ...snapshot(), definitions: [blocked] })));
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.attestStopped(target, blocked, true);
+    backend.mockRejectedValueOnce(new Error("Offline"));
+    await controller.refresh(target);
+    expect(controller.state(target).error).toBe("Offline");
+    for (const open of [() => { controller.beginCreate(target); }, () => { controller.beginEdit(target, blocked); }]) {
+      open();
+      expect(controller.state(target).error).toBeUndefined();
+      controller.attestStopped(target, blocked, true);
+      expect(controller.state(target).attestation).toBeUndefined();
+      await controller.reconcile(target, blocked);
+      controller.cancelEdit(target);
+    }
+    expect(backend.mock.calls.some(([op]) => op === "manage")).toBe(false);
+    await controller.refresh(target);
+    controller.attestStopped(target, blocked, true);
+    await controller.reconcile(target, blocked);
+    expect(backend.mock.calls.filter(([op]) => op === "manage")).toHaveLength(1);
+    controller.disconnect(target);
+  });
+
+  it("coalesces slow off-preview status reads across fresh snapshots and aborts them on navigation", async () => {
+    const pending: { signal: AbortSignal | undefined; release: (response: JsonValue) => void }[] = [];
+    const other = { ...run, id: "other-run", automationId: "another" };
+    let page = true;
+    const backend = vi.fn((operation: string, _input: JsonValue, options?: { signal?: AbortSignal }) => {
+      if (operation === "snapshot") return Promise.resolve(success({ ...snapshot([other]), historyTruncated: true }));
+      if (page) { page = false; return Promise.resolve(success({ runs: [run] })); }
+      return new Promise<JsonValue>((release) => { pending.push({ signal: options?.signal, release }); });
+    });
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.showDetailTab(target, "runs");
+    await controller.loadHistory(target, definition);
+    for (let poll = 0; poll < 3; poll++) await controller.refresh(target);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.signal?.aborted).toBe(false);
+    pending[0]?.release(success({ runs: [{ ...run, status: "completed" }] })); await flushMicrotasks();
+    expect(controller.state(target).history?.runs[0]?.status).toBe("completed");
+    controller.showDetailTab(target, "overview");
+    controller.showDetailTab(target, "runs");
+    page = true;
+    await controller.loadHistory(target, definition);
+    await controller.refresh(target);
+    controller.showWorkspaceActivity(target);
+    expect(pending[1]?.signal?.aborted).toBe(true);
+    pending[1]?.release(success({ runs: [run] })); await flushMicrotasks();
+    expect(controller.state(target).history).toBeUndefined();
+    controller.disconnect(target);
+  });
+
+  it("pages from the oldest preview match and retains the baseline and older pages through active-run polls", async () => {
+    const baseline = { ...run, id: "baseline", status: "completed" } as const;
+    const older = { ...baseline, id: "older" };
+    const newer = { ...baseline, id: "newer" };
+    let preview: AutomationRun[] = [baseline, { ...baseline, automationId: "elsewhere", id: "unrelated" }];
+    let current: AutomationDefinition = { ...definition, diagnostics: { history: [] } };
+    let release: ((response: JsonValue) => void) | undefined;
+    const backend = vi.fn((op: string, input: JsonValue) => {
+      if (op === "snapshot") return Promise.resolve(success({ ...snapshot(preview), definitions: [current], historyTruncated: true }));
+      if (chatRecord(input)["beforeRunId"] === baseline.id) return new Promise<JsonValue>((resolve) => { release = resolve; });
+      return Promise.resolve(success({ runs: [{ ...run, status: "completed" }, baseline, older] }));
+    });
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.showDetailTab(target, "runs");
+    const pending = controller.loadHistory(target, current);
+    expect(backend).toHaveBeenCalledWith("history", { contractVersion: 1, automationId: definition.id, beforeRunId: baseline.id }, { signal: signalMatcher });
+    current = { ...definition, diagnostics: { history: [], activeRunId: run.id } };
+    preview = [run];
+    await controller.refresh(target);
+    release?.(success({ runs: [older] })); await pending;
+    expect(controller.state(target).history?.runs.map((item) => item.id)).toEqual([run.id, baseline.id, older.id]);
+    current = { ...definition, diagnostics: { history: [] } };
+    preview = [newer];
+    await controller.refresh(target);
+    expect(backend).toHaveBeenCalledWith("history", { contractVersion: 1, automationId: definition.id, beforeRunId: newer.id }, { signal: signalMatcher });
+    expect(controller.state(target).history?.runs.map((item) => item.id)).toEqual([newer.id, run.id, baseline.id, older.id]);
+    expect(controller.state(target).history?.runs[1]?.status).toBe("completed");
+    controller.disconnect(target);
+  });
+
+  it("keeps a partial page that already contains the newest run from the next snapshot", async () => {
+    const newest = { ...run, status: "completed" } as const;
+    const older = { ...newest, id: "older" };
+    let count = 100;
+    const backend = vi.fn((operation: string) => operation === "snapshot"
+      ? Promise.resolve(success({ ...snapshot(count === 100 ? [] : [newest]), historyTruncated: true,
+        costStatistics: [{ automationId: definition.id, count, priced: 0, totalMicros: 0 }] }))
+      : Promise.resolve(success({ runs: [newest, older], nextBeforeRunId: older.id })));
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.showDetailTab(target, "runs");
+    count++;
+    await controller.loadHistory(target, definition);
+    await controller.refresh(target);
+    expect(controller.state(target).history?.nextBeforeRunId).toBe(older.id);
+    expect(controller.state(target).history?.runs.map((row) => row.id)).toEqual([newest.id, older.id]);
+    controller.disconnect(target);
+  });
+
+  it.each([true, false])("restarts history after new runs age out of the preview (complete: %s)", async (complete) => {
+    const baseline = { ...run, status: "completed" } as const;
+    const older = { ...baseline, id: "older" };
+    const initial = complete ? [baseline, older] : [baseline, older, { ...baseline, id: "oldest" }];
+    const retained = [...initial];
+    let preview = [baseline];
+    const backend = vi.fn((operation: string, input: JsonValue) => {
+      if (operation === "snapshot") return Promise.resolve(success({ ...snapshot(preview), historyTruncated: true,
+        costStatistics: [{ automationId: definition.id, count: retained.length, priced: 0, totalMicros: 0 }] }));
+      if (chatRecord(input)["beforeRunId"] === baseline.id) return Promise.resolve(success({ runs: [older], ...(complete ? {} : { nextBeforeRunId: older.id }) }));
+      return Promise.resolve(success({ runs: retained }));
+    });
+    const target = context(backend).value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.showDetailTab(target, "runs");
+    await controller.loadHistory(target, definition);
+    expect(controller.state(target).history?.complete).toBe(complete);
+    retained.unshift({ ...baseline, id: "missed" });
+    preview = [{ ...baseline, automationId: "another" }];
+    await controller.refresh(target);
+    expect(controller.state(target).history).toBeUndefined();
+    await controller.loadHistory(target, definition);
+    expect(backend).toHaveBeenLastCalledWith("history", { contractVersion: 1, automationId: definition.id }, { signal: signalMatcher });
+    expect(controller.state(target).history?.runs.map((item) => item.id)).toEqual(retained.map((item) => item.id));
+    expect(controller.state(target).history?.complete).toBe(true);
+    controller.disconnect(target);
+  });
+
+  it("rejects mixed history and discards late pages after selection and machine changes", async () => {
+    const pending: ((value: JsonValue) => void)[] = [];
+    const second = { ...definition, id: "second" };
+    const backend = vi.fn<(operation: string, input: JsonValue, options?: { signal?: AbortSignal }) => Promise<JsonValue>>((operation) => operation === "history" ? new Promise<JsonValue>((resolve) => { pending.push(resolve); })
+      : Promise.resolve(success({ ...snapshot(), definitions: [definition, second], historyTruncated: true })));
+    const target = context(backend).value;
+    const other = context(backend, "another-machine").value;
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.showDetailTab(target, "runs");
+    const first = controller.loadHistory(target, definition);
+    await controller.loadHistory(target, definition);
+    expect(pending).toHaveLength(1);
+    controller.selectDefinition(target, second.id);
+    expect(backend.mock.calls.at(-1)?.[2]?.signal?.aborted).toBe(true);
+    const mixed = controller.loadHistory(target, second);
+    pending[1]?.(success({ runs: [run] })); await mixed;
+    pending[0]?.(success({ runs: [run] })); await first;
+    expect(controller.state(target).history).toMatchObject({ automationId: second.id, runs: [] });
+    expect(controller.state(target).history?.error).toContain("different automation");
+    const retry = controller.loadHistory(target, second);
+    controller.connect(other); await controller.refresh(other);
+    controller.connect(target); await controller.refresh(target);
+    pending[2]?.(success({ runs: [{ ...run, automationId: second.id }] })); await retry;
+    expect(controller.state(target).history).toBeUndefined();
+    expect(controller.state(other).history).toBeUndefined();
+    controller.disconnect(target);
+  });
+
   it("invalidates an older snapshot before refreshing after a mutation", async () => {
     let resolveStale: ((value: JsonValue) => void) | undefined;
     let snapshotCalls = 0;
@@ -435,6 +704,52 @@ describe("AutomationsController", () => {
     expect(controller.state(target.value).notice).toContain("workspace-empty");
     expect(controller.state(target.value).editor).toBeUndefined();
     controller.disconnect(target.value);
+  });
+
+  it("bounds catalog concurrency and total time, retaining healthy projects when others hang or fail", async () => {
+    vi.useFakeTimers();
+    const target = context(() => Promise.resolve(success(snapshot()))).value;
+    const controller = new AutomationsController();
+    try {
+      let active = 0;
+      let peak = 0;
+      const projects = Array.from({ length: 10 }, (_, index) => ({ id: String(index), name: `Project ${String(index)}`, path: "/repo" }));
+      vi.spyOn(target.catalog.projects, "list").mockResolvedValue(projects);
+      vi.spyOn(target.catalog.workspaces, "list").mockImplementation(async (id) => {
+        peak = Math.max(peak, ++active);
+        if (id === "0") return new Promise(() => undefined);
+        await Promise.resolve();
+        active--;
+        if (id === "1") throw new Error("Unavailable");
+        return [{ id: `workspace-${id}`, projectId: id, path: "/repo", label: "Other", isMain: true }];
+      });
+      controller.connect(target); await controller.refresh(target);
+      controller.beginCreate(target);
+      expect(controller.state(target).editor).toMatchObject({ projectId: "project-1", workspaceId: "workspace-1" });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(4);
+      expect(controller.state(target).targetError).toContain("Partial target list");
+      expect(controller.state(target).targetError).toContain("timed out");
+      expect(controller.state(target).targetError).toContain("Project 1: Unavailable");
+      expect(controller.state(target).targets).toHaveLength(8);
+    } finally { controller.disconnect(target); vi.useRealTimers(); }
+  });
+
+  it("keeps a retained draft retryable when target discovery is interrupted", async () => {
+    const target = context(() => Promise.resolve(success(snapshot()))).value;
+    vi.spyOn(target.catalog.projects, "list").mockImplementationOnce(() => new Promise(() => undefined));
+    const controller = new AutomationsController(timerFixture().api);
+    controller.connect(target); await controller.refresh(target);
+    controller.beginCreate(target);
+    controller.updateEditor(target, { name: "Draft" });
+    controller.disconnect(target); controller.connect(target); await controller.refresh(target);
+    expect(controller.state(target).editor?.name).toBe("Draft");
+    expect(controller.state(target).targetError).toContain("interrupted");
+    await controller.discoverTargets(target);
+    expect(controller.state(target).targetError).toBeUndefined();
+    expect(controller.state(target).targets?.some((item) => item.workspaceId === "workspace-empty")).toBe(true);
+    controller.disconnect(target);
   });
 
   it("discards obsolete discovery and reports catalog failures without guessing another target", async () => {

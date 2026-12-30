@@ -5,6 +5,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 export const AUTOMATIONS_CONTRACT_VERSION = 1;
 export const AUTOMATIONS_OPERATIONS = Object.freeze({
   snapshot: "snapshot",
+  history: "history",
 } as const);
 
 export type AutomationTrigger =
@@ -37,7 +38,20 @@ export interface AutomationUsageSnapshot {
   estimatedCostMicros?: number;
   capturedAt: string;
 }
+export interface AutomationEvent {
+  at: string;
+  reason: string;
+  source: string;
+  runId?: string;
+  revision: number;
+}
+export interface AutomationDiagnostics {
+  history: AutomationEvent[];
+  blocker?: { runId: string; sessionId?: string; ambiguousSession?: boolean; reason?: string; at: string };
+  activeRunId?: string;
+}
 export interface AutomationDefinition {
+  diagnostics?: AutomationDiagnostics;
   id: string;
   projectId: string;
   workspaceId: string;
@@ -120,9 +134,14 @@ export interface AutomationPatch {
   timeoutMs?: number;
   enabled?: boolean;
 }
+// Historical input snapshots stay in the store, not in every panel refresh.
+export type AutomationRunSummary = Omit<AutomationRun, "prompt" | "trigger">;
+export interface AutomationHistory { runs: AutomationRunSummary[]; nextBeforeRunId?: string }
 export interface AutomationSnapshot {
   definitions: AutomationDefinition[];
-  runs: AutomationRun[];
+  runs: AutomationRunSummary[];
+  historyTruncated?: boolean;
+  nextAfterId?: string;
   costStatistics?: { automationId: string; count: number; priced: number; totalMicros: number }[];
   models: AutomationModel[];
   thinkingLevels: string[];
@@ -156,7 +175,9 @@ export function parseAutomationSnapshot(value: unknown): AutomationSnapshot {
   const record = expectRecord(value, "snapshot");
   return {
     definitions: expectArray(record["definitions"], "definitions").map(parseDefinition),
-    runs: expectArray(record["runs"], "runs").map(parseRun),
+    runs: expectArray(record["runs"], "runs").map(parseRunSummary),
+    ...(record["nextAfterId"] === undefined ? {} : { nextAfterId: expectString(record["nextAfterId"], "nextAfterId") }),
+    ...(record["historyTruncated"] === undefined ? {} : { historyTruncated: expectBoolean(record["historyTruncated"], "historyTruncated") }),
     ...(record["costStatistics"] === undefined ? {} : { costStatistics: expectArray(record["costStatistics"], "costStatistics").map((value) => {
       const stats = expectRecord(value, "cost statistics");
       return { automationId: expectString(stats["automationId"], "automationId"), count: expectNumber(stats["count"], "count"), priced: expectNumber(stats["priced"], "priced"), totalMicros: expectNumber(stats["totalMicros"], "totalMicros") };
@@ -175,7 +196,42 @@ export function parseAutomationDefinition(value: unknown): AutomationDefinition 
 }
 
 export function parseAutomationRun(value: unknown): AutomationRun {
-  return parseRun(value);
+  const record = expectRecord(value, "automation run");
+  return { ...parseRunSummary(record), prompt: expectString(record["prompt"], "run.prompt"), trigger: parseTrigger(record["trigger"]) };
+}
+
+export function parseAutomationHistory(value: unknown): AutomationHistory {
+  const record = expectRecord(value, "automation history");
+  const runs = expectArray(record["runs"], "runs").map(parseRunSummary);
+  const nextBeforeRunId = optionalString(record["nextBeforeRunId"], "history cursor");
+  if (nextBeforeRunId !== undefined && (!nextBeforeRunId || nextBeforeRunId !== runs.at(-1)?.id)) throw invalid("history cursor");
+  return { runs, ...(nextBeforeRunId === undefined ? {} : { nextBeforeRunId }) };
+}
+
+function parseDiagnostics(value: unknown): AutomationDiagnostics {
+  const record = expectRecord(value, "diagnostics");
+  const history = expectArray(record["history"], "history").map((item) => {
+    const event = expectRecord(item, "event");
+    const runId = optionalString(event["runId"], "event.runId");
+    return {
+      at: expectString(event["at"], "event.at"), reason: expectString(event["reason"], "event.reason"),
+      source: expectString(event["source"], "event.source"), revision: expectNumber(event["revision"], "event.revision"),
+      ...(runId === undefined ? {} : { runId }),
+    };
+  });
+  const diagnostics: AutomationDiagnostics = { history };
+  if (record["activeRunId"] !== undefined) diagnostics.activeRunId = expectString(record["activeRunId"], "activeRunId");
+  if (record["blocker"] !== undefined) {
+    const blocker = expectRecord(record["blocker"], "blocker");
+    const reason = optionalString(blocker["reason"], "blocker.reason");
+    const sessionId = optionalString(blocker["sessionId"], "blocker.sessionId");
+    diagnostics.blocker = {
+      at: expectString(blocker["at"], "blocker.at"), runId: expectString(blocker["runId"], "blocker.runId"),
+      ...(blocker["ambiguousSession"] === undefined ? {} : { ambiguousSession: expectBoolean(blocker["ambiguousSession"], "ambiguousSession") }),
+      ...(reason === undefined ? {} : { reason }), ...(sessionId === undefined ? {} : { sessionId }),
+    };
+  }
+  return diagnostics;
 }
 
 function parseDefinition(value: unknown): AutomationDefinition {
@@ -188,6 +244,7 @@ function parseDefinition(value: unknown): AutomationDefinition {
   const nextRunAt = optionalString(record["nextRunAt"], "definition.nextRunAt");
   const archivedAt = optionalString(record["archivedAt"], "definition.archivedAt");
   return {
+    ...(record["diagnostics"] === undefined ? {} : { diagnostics: parseDiagnostics(record["diagnostics"]) }),
     id: expectString(record["id"], "definition.id"),
     projectId: expectString(record["projectId"], "definition.projectId"),
     workspaceId: expectString(record["workspaceId"], "definition.workspaceId"),
@@ -211,7 +268,7 @@ function parseDefinition(value: unknown): AutomationDefinition {
   };
 }
 
-function parseRun(value: unknown): AutomationRun {
+function parseRunSummary(value: unknown): AutomationRunSummary {
   const record = expectRecord(value, "automation run");
   const actualThinkingLevel = optionalString(record["actualThinkingLevel"], "run.actualThinkingLevel");
   return {
@@ -220,7 +277,7 @@ function parseRun(value: unknown): AutomationRun {
     projectId: expectString(record["projectId"], "run.projectId"), workspaceId: expectString(record["workspaceId"], "run.workspaceId"), workspacePath: expectString(record["workspacePath"], "run.workspacePath"),
     source: expectEnum(record["source"], ["manual", "scheduled"], "run.source"), scheduledFor: expectString(record["scheduledFor"], "run.scheduledFor"),
     status: expectEnum(record["status"], ["queued", "starting", "running", "cancelling", "completed", "failed", "cancelled", "timed_out", "skipped", "unknown"], "run.status"),
-    prompt: expectString(record["prompt"], "run.prompt"), trigger: parseTrigger(record["trigger"]), configuredModel: parseModelPolicy(record["configuredModel"]), configuredThinking: parseThinkingPolicy(record["configuredThinking"]),
+    configuredModel: parseModelPolicy(record["configuredModel"]), configuredThinking: parseThinkingPolicy(record["configuredThinking"]),
     ...(record["actualModel"] === undefined ? {} : { actualModel: parseModel(record["actualModel"]) }),
     ...(actualThinkingLevel === undefined ? {} : { actualThinkingLevel }),
     timeoutMs: expectNumber(record["timeoutMs"], "run.timeoutMs"), queuedAt: expectString(record["queuedAt"], "run.queuedAt"),

@@ -8,6 +8,7 @@ import { registerAutomationChatTool } from "./chat-tool.js";
 function fixture() {
   let tool: Tool | undefined;
   let exposure: string | undefined;
+  let prepare: ((input: unknown) => unknown) | undefined;
   let execute: ((args: unknown[]) => Promise<unknown>) | undefined;
   const request = vi.fn(() => Promise.resolve({ workspaces: [] }));
   const forScope = vi.fn(() => ({ request }));
@@ -20,6 +21,7 @@ function fixture() {
     on: vi.fn(), events: { emit, on: vi.fn() }, registerTool: (value) => {
       tool = { name: value.name, description: value.description, parameters: value.parameters };
       exposure = value.exposure;
+      prepare = value.prepareArguments;
       execute = async (args) => { const result: unknown = await Reflect.apply(value.execute.bind(value), value, args); return result; };
     },
   });
@@ -28,6 +30,7 @@ function fixture() {
   const signal = new AbortController().signal;
   const invoke = async (input: Record<string, JsonValue>, validate = true) => {
     if (!execute) throw new Error("Missing tool execute");
+    if (validate) prepare?.(input);
     const params: unknown = validate ? validateToolArguments(registered, { type: "toolCall", id: "test", name: registered.name, arguments: input }) : input;
     const result: unknown = await execute(["test", params, signal, undefined, { cwd: "/repo" }]);
     return result;
@@ -43,8 +46,8 @@ describe("automations chat-tool schema and action validation", () => {
     const declaration = renderToolSignature({ name: tool.name, inputSchema: chatRecord(tool.parameters) });
     expect(exposure).toBe("deferred");
     expect(declaration).not.toContain("args: unknown");
-    expect(declaration).toContain('action: "list" | "inspect" | "create" | "update" | "run" | "enable" | "pause" | "archive" | "restore" | "delete" | "cancel"');
-    for (const field of ["automationId", "expectedRevision", "draft", "patch", "runId", "projectId", "workspaceId", "archiveSessions", "archiveSessionAfter"]) expect(declaration).toContain(`${field}?:`);
+    expect(declaration).toContain('action: "list" | "inspect" | "create" | "update" | "run" | "enable" | "pause" | "archive" | "restore" | "delete" | "cancel" | "reconcile"');
+    for (const field of ["automationId", "expectedRevision", "draft", "patch", "runId", "projectId", "workspaceId", "archiveSessions", "archiveSessionAfter", "scope", "afterId", "beforeRunId", "confirmStopped"]) expect(declaration).toContain(`${field}?:`);
     for (const field of ["name", "prompt", "trigger", "model", "thinking"]) expect(declaration).toContain(`${field}:`);
     expect(declaration).toContain("required for update/run/enable/pause/archive/restore/delete");
     expect(declaration).toContain("Required for create only");
@@ -56,7 +59,11 @@ describe("automations chat-tool schema and action validation", () => {
 
   it.each([
     { action: "list" },
+    ...["current", "saved", "all"].map((scope) => ({ action: "list", scope })),
+    { action: "inspect", automationId: "id", beforeRunId: "cursor" },
+    { action: "reconcile", automationId: "id", expectedRevision: 4, runId: "blocker", confirmStopped: true },
     { action: "list", projectId: "project", workspaceId: "workspace" },
+    { action: "list", projectId: "project", workspaceId: "workspace", afterId: "cursor" },
     { action: "inspect", automationId: "id" },
     { action: "create", draft },
     { action: "create", draft, projectId: "project", workspaceId: "workspace" },
@@ -78,6 +85,13 @@ describe("automations chat-tool schema and action validation", () => {
     ...["restore", "delete", "inspect", "run", "pause", "enable", "create", "list", "update", "cancel"].map((action): [Record<string, JsonValue>, string] => [{ action, automationId: "id", expectedRevision: 1, archiveSessions: true }, "Unexpected"]),
     [{ action: "archive", automationId: "id", expectedRevision: 1, archiveSessionAfter: "id" }, "archiveSessionAfter requires"],
     [{ action: "inspect" }, "inspect requires automationId"],
+    [{ action: "inspect", automationId: "id", beforeRunId: " " }, "exact beforeRunId"],
+    [{ action: "list", scope: "guess" }, "scope"],
+    [{ action: "list", afterId: "cursor" }, "BOTH exact"],
+    [{ action: "list", scope: "saved", projectId: "p", workspaceId: "w" }, "not both"],
+    [{ action: "enable", automationId: "id", expectedRevision: 1, confirmStopped: true }, "Unexpected"],
+    [{ action: "reconcile", automationId: "id", expectedRevision: 1, runId: "r" }, "confirmStopped"],
+    ...[false, "true", 1].map((confirmStopped): [Record<string, JsonValue>, string] => [{ action: "reconcile", automationId: "id", runId: "r", expectedRevision: 1, confirmStopped }, "confirmStopped"]),
     [{ action: "create" }, "create requires draft"],
     [{ action: "update", automationId: "id" }, "update requires expectedRevision"],
     [{ action: "update", automationId: "id", expectedRevision: 1 }, "update requires patch"],

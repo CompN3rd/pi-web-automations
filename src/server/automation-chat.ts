@@ -1,9 +1,12 @@
 import { hostname } from "node:os";
+import { isAbsolute, normalize } from "node:path";
 import type { PiWebHostWorkspacesV1, PluginCatalogV1, PluginSessionLifecycleV1 } from "@jmfederico/pi-web/server-plugin-api";
 import { chatRecord, chatString, validateAutomationAction } from "../browser/chat-protocol.js";
 import type { AutomationService } from "./automation-service.js";
 import { SessionArchiver } from "./session-archive.js";
-import { parseDraft, parsePatch } from "./automation-backend.js";
+import { historyPage, parseDraft, parsePatch } from "./automation-backend.js";
+import { discoverAutomations, exactDefinitions, validateAuthority } from "./discovery.js";
+import { diagnosticSummary } from "../browser/diagnostics.js";
 
 /** Shared machine-local management, with fresh host authority before every mutation. */
 export class AutomationChat {
@@ -23,11 +26,25 @@ export class AutomationChat {
   }
 
   private async discoverTargets(reads: ManagementReads) {
-    const targets = [];
+    // Implicit create needs a complete, unambiguous catalog, never a partial list or saved hint.
     const projects = await reads.read("catalog.projects.list", () => this.catalog.projects.list({ signal: reads.signal }));
-    for (const project of projects) {
-      const workspaces = await reads.read(`catalog.workspaces.list (project ${project.id})`, () => this.catalog.workspaces.list(project.id, { signal: reads.signal }));
-      for (const workspace of workspaces) targets.push({ projectId: project.id, workspaceId: workspace.id, path: workspace.path });
+    const targets = [];
+    for (let i = 0; i < projects.length; i += 4) {
+      const batch = new AbortController();
+      const signal = AbortSignal.any([reads.signal, batch.signal]);
+      const pages = await reads.read("catalog.workspaces.list (implicit creation batch)", () => Promise.all(projects.slice(i, i + 4).map(async (project) => {
+        const workspaces = await this.catalog.workspaces.list(project.id, { signal });
+        return workspaces.map((workspace) => {
+          if (workspace.projectId !== project.id || !workspace.path) throw new Error("Incomplete workspace discovery; supply BOTH exact projectId/workspaceId");
+          return { projectId: project.id, workspaceId: workspace.id, path: workspace.path };
+        });
+      }))).finally(() => { batch.abort(); });
+      for (const page of pages) targets.push(...page);
+    }
+    const key = ({ projectId, workspaceId }: WorkspaceSelection) => JSON.stringify([projectId, workspaceId]);
+    const available = new Set(targets.map(key));
+    if (available.size !== targets.length || this.service.definitionScopes().some((scope) => !available.has(key(scope)))) {
+      throw new Error("Incomplete workspace discovery; supply BOTH exact projectId/workspaceId");
     }
     return targets;
   }
@@ -37,10 +54,11 @@ export class AutomationChat {
     signal.throwIfAborted();
     const machine = { id: "local", name: hostname(), scope: "backend machine" };
     const action = input["action"];
-    const resolve = (scope: WorkspaceSelection) => reads.read(`workspaces.resolve (project ${scope.projectId}, workspace ${scope.workspaceId})`, () => this.workspaces.resolve(scope));
+    const resolve = (scope: WorkspaceSelection, privateRoute = false) => reads.read(privateRoute ? "workspaces.resolve (stored automation)" : `workspaces.resolve (project ${scope.projectId}, workspace ${scope.workspaceId})`, async () => validateAuthority(scope, await this.workspaces.resolve(scope)));
     if (action === "create") {
       const hasTarget = input["projectId"] !== undefined || input["workspaceId"] !== undefined;
-      if (!hasTarget && !current && typeof hint === "string") current = currentWorkspace(await this.discoverTargets(reads), hint);
+      const inferred = !hasTarget && !current;
+      if (inferred && typeof hint === "string" && hint.trim()) current = currentWorkspace(await this.discoverTargets(reads), hint);
       const scope = hasTarget ? { projectId: chatString(input["projectId"]), workspaceId: chatString(input["workspaceId"]) } : current;
       if (!scope) throw new Error("Current workspace is ambiguous or unavailable; discover targets and supply BOTH exact projectId/workspaceId");
       const draft = parseDraft(input["draft"]);
@@ -55,6 +73,7 @@ export class AutomationChat {
       }
       const authority = await resolve(scope);
       this.lifetime.throwIfAborted(); signal.throwIfAborted();
+      if (inferred && authority.workspace.path !== hint) throw new Error("Current workspace changed; supply BOTH exact projectId/workspaceId");
       const definition = this.service.create({ ...scope, workspacePath: authority.workspace.path }, draft, input["activate"] === true);
       return { machine, project: authority.project, workspace: authority.workspace, saved: true, definition,
         message: definition.enabled ? "Saved and enabled." : "Saved disabled draft. Enable when ready; testing is optional." };
@@ -62,37 +81,22 @@ export class AutomationChat {
     if (action === "list") {
       const requested = input["projectId"] !== undefined
         ? { projectId: chatString(input["projectId"]), workspaceId: chatString(input["workspaceId"]) } : undefined;
-      // Exact-scope discovery must not enumerate unrelated providers, even to infer cwd.
-      // Machine-wide discovery keeps one catalog snapshot for ordering and listing.
-      const targets = requested ? [] : await this.discoverTargets(reads);
-      const selected = current ?? currentWorkspace(targets, hint);
-      const scopes = requested ? [requested] : targets.map(({ projectId, workspaceId }) => ({ projectId, workspaceId }));
-      const ordered = !requested && selected ? [selected, ...scopes.filter((scope) => scope.projectId !== selected.projectId || scope.workspaceId !== selected.workspaceId)] : scopes;
-      const groups = [];
-      let currentAuthority;
-      let unavailableWorkspaces = 0;
-      for (const scope of ordered) {
-        let authority;
-        try { authority = await resolve(scope); }
-        catch (error) {
-          signal.throwIfAborted();
-          if (requested) throw error;
-          unavailableWorkspaces += 1; continue;
-        }
-        if (scope.projectId === selected?.projectId && scope.workspaceId === selected.workspaceId) currentAuthority = authority;
-        signal.throwIfAborted();
-        const definitions = this.service.list({ ...scope, workspacePath: authority.workspace.path });
-        groups.push({ project: authority.project, workspace: authority.workspace,
-          definitions: definitions.map((definition) => ({ id: definition.id, name: definition.name, description: definition.description, enabled: definition.enabled, archivedAt: definition.archivedAt, revision: definition.revision, testedRevision: definition.testedRevision, trigger: definition.trigger })) });
-      }
-      return { machine, currentWorkspace: currentAuthority?.workspace, generatedAt: new Date().toISOString(), unavailableWorkspaces, workspaces: groups };
+      if (!requested) return { machine, ...await discoverAutomations(this.service, this.workspaces, this.catalog, input, current, hint, signal, reads.deadline) };
+      // Exact scope bypasses unrelated providers and must never turn a denial into an empty list.
+      const { project, workspace } = await resolve(requested);
+      signal.throwIfAborted();
+      const afterId = input["afterId"] === undefined ? undefined : chatString(input["afterId"]);
+      const { definitions, nextAfterId } = exactDefinitions(this.service, { ...requested, workspacePath: workspace.path }, afterId);
+      return { machine, ...(current?.projectId === project.id && current.workspaceId === workspace.id ? { currentWorkspace: workspace } : {}),
+        generatedAt: new Date().toISOString(), complete: nextAfterId === undefined, ...(nextAfterId !== undefined ? { nextAfterId, stopReason: "limit" } : {}),
+        unavailableWorkspaces: 0, workspaces: [{ project, workspace, definitions }] };
     }
     const automationId = chatString(input["automationId"]);
     const storedScope = this.service.definitionScope(automationId);
     const notFound = "Automation not found in currently accessible workspaces on this machine; list and use an exact id";
     if (!storedScope) throw new Error(notFound);
     let authority;
-    try { authority = await resolve(storedScope); }
+    try { authority = await resolve(storedScope, true); }
     catch { signal.throwIfAborted(); throw new Error(notFound); }
     this.lifetime.throwIfAborted(); signal.throwIfAborted();
     const scope = { ...storedScope, workspacePath: authority.workspace.path };
@@ -124,6 +128,29 @@ export class AutomationChat {
       }
       // Validated above, kept explicit for the service's typed revision contract.
       if (typeof revision !== "number") throw new Error("Action requires expectedRevision");
+      if (action === "reconcile") {
+        const runId = chatString(input["runId"]);
+        const blocker = definition.diagnostics?.blocker;
+        if (blocker?.runId !== runId) throw new Error("Inspect the current blocking run before reconciliation");
+        if (blocker.ambiguousSession === true) throw new Error("Conflicting session identities; cannot safely reconcile");
+        if (blocker.sessionId !== undefined) {
+          const sessionId = blocker.sessionId;
+          const checkSession = async () => {
+            const session = await reads.read("check blocking session", () => this.catalog.sessions.get({ ...storedScope, sessionId }, { signal }));
+            if (session.id !== sessionId || !isAbsolute(session.cwd) || normalize(session.cwd) !== normalize(target.workspacePath)
+              || (session.runtime !== "idle" && session.runtime !== "not-hosted")) throw new Error("Blocking session is busy or could not be verified; do not reconcile");
+          };
+          await checkSession();
+          const refreshed = await resolve(storedScope, true);
+          if (refreshed.workspace.path !== target.workspacePath) throw new Error("Workspace changed; inspect again before reconciliation");
+          // Provider resolution may be slow. Sample runtime again immediately before commit.
+          // This is a guard, not an exclusive lease or replacement for operator verification.
+          await checkSession();
+          signal.throwIfAborted();
+        }
+        const saved = perform(() => this.service.reconcile(automationId, target, revision, runId, blocker.sessionId));
+        return { ...result, definition: saved, summary: diagnosticSummary(saved), message: "Operator confirmation recorded. The run remains unknown. No work stopped or started; scheduling remains paused. Inspect for other blockers." };
+      }
       if (action === "run") {
         const run = perform(() => this.service.runNow(automationId, target, revision));
         return { ...result, run, message: "Run/test queued, not completed. Inspect for status and the visible sessionId once created. Only successful settlement tests this revision." };
@@ -146,8 +173,9 @@ export class AutomationChat {
       const saved = perform(() => this.service.update(automationId, { ...target, expectedRevision: revision, enabled: action === "enable" }));
       return { ...result, definition: saved, message: action === "enable" ? "Schedule enabled." : "Schedule paused; this does not cancel existing runs." };
     }
-    return { ...attribution, project: authority.project, workspace: authority.workspace, definition,
-      runs: this.service.listRuns(scope, { automationId, limit: 20 }) };
+    const cursor = input["beforeRunId"] === undefined ? undefined : chatString(input["beforeRunId"]);
+    return { ...attribution, project: authority.project, workspace: authority.workspace, definition, summary: diagnosticSummary(definition),
+      ...historyPage(this.service, scope, automationId, 20, cursor) };
   }
 }
 

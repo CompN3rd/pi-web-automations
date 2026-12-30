@@ -1,5 +1,5 @@
 import type { LocalizationReader } from "@jmfederico/pi-web/plugin-api";
-import type { AutomationRun, AutomationTrigger, AutomationUsageSnapshot } from "./contracts.js";
+import type { AutomationRunSummary as AutomationRun, AutomationTrigger, AutomationUsageSnapshot } from "./contracts.js";
 import { formatCost } from "./run-visualization.js";
 
 /** Read preferences at render time so changing host settings never leaves stale formatters. */

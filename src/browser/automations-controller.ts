@@ -3,12 +3,13 @@ import {
   AUTOMATIONS_CONTRACT_VERSION,
   AUTOMATIONS_OPERATIONS,
   parseAutomationEnvelope,
+  parseAutomationHistory,
   parseAutomationSnapshot,
   type AutomationDefinition,
   type AutomationDraft,
   type AutomationModelPolicy,
   type AutomationPatch,
-  type AutomationRun,
+  type AutomationRunSummary as AutomationRun,
   type AutomationSnapshot,
   type AutomationThinkingPolicy,
   type AutomationTrigger,
@@ -20,6 +21,8 @@ import { chatRecord } from "./chat-protocol.js";
 export const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const IDLE_POLL_INTERVAL_MS = 15_000;
 const STATE_LIMIT = 8;
+const CATALOG_TIMEOUT_MS = 5_000;
+const CATALOG_CONCURRENCY = 4;
 const ACTIVE_STATUSES = new Set(["queued", "starting", "running", "cancelling"]);
 
 type TimerHandle = ReturnType<typeof setTimeout>;
@@ -59,10 +62,23 @@ export function visibleDefinitions(state: AutomationPanelState): AutomationDefin
     && (state.filter === undefined || state.filter === "all" || triggerKind(item) === state.filter)) ?? [];
 }
 
+interface RunHistory {
+  automationId: string;
+  revision: number;
+  runs: AutomationRun[];
+  nextBeforeRunId?: string;
+  pageRequest?: AbortController;
+  statusRequest?: { runId: string; cancellation: AbortController };
+  complete: boolean;
+  error?: string;
+  refreshError?: string;
+}
+
 export interface AutomationPanelState {
   filter?: TriggerFilter;
   context: WorkspacePanelContextV5;
   snapshot?: AutomationSnapshot;
+  snapshotValid: boolean;
   loading: boolean;
   mutating: boolean;
   error: string | undefined;
@@ -74,14 +90,17 @@ export interface AutomationPanelState {
   showArchived?: boolean;
   detailTab?: "overview" | "runs" | "configuration";
   workspaceActivity?: boolean;
+  history?: RunHistory;
+  attestation?: { automationId: string; expectedRevision: number; runId: string };
   confirmation?: { definition: AutomationDefinition; action: "archive" | "delete"; archiveSessions?: boolean };
   sessionArchive?: { automationId: string; summary: SessionArchiveSummary; expectedRevision?: number; unconfirmedBatch?: string };
   archiveCancellation?: AbortController;
   targets?: AutomationTarget[];
   targetError?: string;
-  targetSequence: number;
+  targetDiscovery?: AbortController;
   retained: boolean;
   requestSequence: number;
+  snapshotCancellation?: AbortController;
   request: Promise<void> | undefined;
 }
 
@@ -126,6 +145,7 @@ export class AutomationsController {
     const key = JSON.stringify([automation, view, tab, filter]);
     if (key !== state.routeKey) {
       state.routeKey = key;
+      resetDetail(state);
       delete state.confirmation;
       delete state.selectedId;
       delete state.linkedId;
@@ -180,18 +200,32 @@ export class AutomationsController {
     state.requestSequence = sequence;
     state.loading = state.snapshot === undefined;
     this.render(state);
-    const request = this.request(context, AUTOMATIONS_OPERATIONS.snapshot, { contractVersion: AUTOMATIONS_CONTRACT_VERSION, limit: 200 }, parseAutomationSnapshot)
+    const cancellation = new AbortController();
+    state.snapshotCancellation = cancellation;
+    const request = this.readSnapshot(context, cancellation.signal)
       .then((snapshot) => {
         if (!this.accepts(state, context, sequence)) return;
+        const previous = selectedDefinition(state);
+        const previousCount = state.history && retainedRunCount(state.snapshot, state.history.automationId);
         state.snapshot = snapshot;
+        state.snapshotValid = true;
         this.reconcileSelection(state);
+        const selected = selectedDefinition(state);
+        if (previous?.id !== selected?.id || previous?.revision !== selected?.revision) resetDetail(state);
+        if (previous?.diagnostics?.blocker?.runId !== selected?.diagnostics?.blocker?.runId
+          || previous?.diagnostics?.blocker?.sessionId !== selected?.diagnostics?.blocker?.sessionId
+          || (selected && reconciliationPrerequisite(selected) !== undefined)) delete state.attestation;
+        if (state.history) void this.refreshHistory(context, state, state.history, snapshot, previousCount);
         state.error = undefined;
       })
       .catch((error: unknown) => {
-        if (this.accepts(state, context, sequence)) state.error = errorMessage(error);
+        if (!this.accepts(state, context, sequence)) return;
+        state.snapshotValid = false;
+        delete state.attestation;
+        state.error = errorMessage(error);
       })
       .finally(() => {
-        if (state.request === request) state.request = undefined;
+        if (state.request === request) { state.request = undefined; delete state.snapshotCancellation; }
         if (!this.accepts(state, context, sequence)) return;
         state.loading = false;
         this.render(state);
@@ -201,37 +235,93 @@ export class AutomationsController {
     return request;
   }
 
+  private async readSnapshot(context: WorkspacePanelContextV5, signal: AbortSignal): Promise<AutomationSnapshot> {
+    const input = { contractVersion: AUTOMATIONS_CONTRACT_VERSION, compact: true };
+    const read = (input: JsonValue) => this.request(context, AUTOMATIONS_OPERATIONS.snapshot, input, parseAutomationSnapshot, signal);
+    let first: AutomationSnapshot;
+    try {
+      first = await read(input);
+    } catch (error) {
+      // Older v1 backends reject additional keys rather than ignoring them.
+      if (!(error instanceof AutomationDomainError && error.code === "invalid-input" && error.message === "Unexpected input field: compact")) throw error;
+      signal.throwIfAborted();
+      return read({ contractVersion: AUTOMATIONS_CONTRACT_VERSION, limit: 200 });
+    }
+    let cursor = first.nextAfterId;
+    delete first.nextAfterId;
+    while (cursor !== undefined) {
+      signal.throwIfAborted();
+      if (!cursor || first.definitions.at(-1)?.id !== cursor) throw new Error("Invalid snapshot cursor");
+      const page = await read({ ...input, afterId: cursor });
+      if (page.nextAfterId !== undefined && page.nextAfterId <= cursor) throw new Error("Snapshot cursor did not advance");
+      first.definitions.push(...page.definitions);
+      cursor = page.nextAfterId;
+    }
+    // Match the old SQLite ORDER BY name COLLATE NOCASE, created_at (ASCII case folding).
+    const fold = (name: string) => name.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+    first.definitions.sort((a, b) => {
+      const left = fold(a.name), right = fold(b.name);
+      return left === right ? a.createdAt.localeCompare(b.createdAt) : left < right ? -1 : 1;
+    });
+    return first;
+  }
+
   beginCreate(context: WorkspacePanelContextV5): void {
     const state = this.stateFor(context);
     const snapshot = state.snapshot;
+    delete state.targets;
     state.editor = {
       projectId: context.workspace.projectId, workspaceId: context.workspace.id,
       name: "", description: "", prompt: "", trigger: { type: "manual" }, model: { mode: "default" }, thinking: { mode: "default" },
       timeoutMs: snapshot?.defaultTimeoutMs ?? 3_600_000,
     };
     state.error = undefined;
-    this.render(state);
     void this.discoverTargets(context);
   }
 
   async discoverTargets(context: WorkspacePanelContextV5): Promise<void> {
     const state = this.stateFor(context);
-    const sequence = ++state.targetSequence;
-    try {
-      const targets: AutomationTarget[] = [];
-      for (const project of await context.catalog.projects.list()) {
-        for (const workspace of await context.catalog.workspaces.list(project.id)) {
-          targets.push({ projectId: project.id, workspaceId: workspace.id, label: `${project.name} / ${workspace.label} (${project.id} / ${workspace.id})` });
+    state.targetDiscovery?.abort();
+    const discovery = new AbortController();
+    state.targetDiscovery = discovery;
+    delete state.targetError;
+    this.render(state);
+    const { signal } = discovery;
+    const targets: AutomationTarget[] = [];
+    const failures: string[] = [];
+    const timeout = this.timers.setTimeout(() => { discovery.abort(); }, CATALOG_TIMEOUT_MS);
+    const discover = async () => {
+      const projects = await context.catalog.projects.list({ signal });
+      const queue = projects.values();
+      const worker = async () => {
+        for (const project of queue) {
+          if (signal.aborted) return;
+          try {
+            const workspaces = await context.catalog.workspaces.list(project.id, { signal });
+            signal.throwIfAborted();
+            for (const workspace of workspaces) {
+              targets.push({ projectId: project.id, workspaceId: workspace.id, label: `${project.name} / ${workspace.label} (${project.id} / ${workspace.id})` });
+            }
+          } catch (error) {
+            failures.push(`${project.name}: ${errorMessage(error)}`);
+          }
         }
-      }
-      if (!state.retained || state.targetSequence !== sequence || this.connectedKey !== contextKey(context)) return;
-      state.targets = targets;
-      delete state.targetError;
+      };
+      await Promise.all(Array.from({ length: Math.min(CATALOG_CONCURRENCY, projects.length) }, worker));
+    };
+    try {
+      // Older hosts may ignore the signal. Return the successes already available at the deadline.
+      await Promise.race([discover(), new Promise<void>((resolve) => { signal.addEventListener("abort", () => { resolve(); }, { once: true }); })]);
     } catch (error) {
-      if (!state.retained || state.targetSequence !== sequence || this.connectedKey !== contextKey(context)) return;
-      delete state.targets;
-      state.targetError = `Target discovery failed: ${errorMessage(error)}`;
+      failures.push(errorMessage(error));
+    } finally {
+      this.timers.clearTimeout(timeout);
     }
+    if (!state.retained || state.targetDiscovery !== discovery || this.connectedKey !== contextKey(context)) return;
+    delete state.targetDiscovery;
+    state.targets = targets.sort((a, b) => a.label.localeCompare(b.label));
+    if (signal.aborted) failures.unshift("Discovery timed out");
+    if (failures.length > 0) state.targetError = `Partial target list. ${failures.slice(0, 3).join("; ")}. The current workspace is still available.`;
     this.render(state);
   }
 
@@ -256,6 +346,8 @@ export class AutomationsController {
   cancelEdit(context: WorkspacePanelContextV5): void {
     const state = this.stateFor(context);
     delete state.editor;
+    state.targetDiscovery?.abort();
+    delete state.targetDiscovery;
     this.render(state);
   }
 
@@ -266,11 +358,16 @@ export class AutomationsController {
     this.render(state);
   }
 
-  async saveEditor(context: WorkspacePanelContextV5): Promise<void> {
+  async saveEditor(context: WorkspacePanelContextV5, displayedTarget?: string): Promise<void> {
     const state = this.stateFor(context);
     const editor = state.editor;
     if (editor === undefined) return;
     if (editor.automationId === undefined) {
+      if (displayedTarget !== undefined && displayedTarget !== JSON.stringify([editor.projectId, editor.workspaceId])) {
+        state.error = "Target workspace changed. Select the intended workspace again before saving.";
+        this.render(state);
+        return;
+      }
       const draft: AutomationDraft = editorDraft(editor);
       await this.mutate(context, { action: "create", projectId: editor.projectId, workspaceId: editor.workspaceId, draft: json(draft) },
         `Automation draft created in project ${editor.projectId}, workspace ${editor.workspaceId}. Open that workspace to enable it.`);
@@ -287,12 +384,14 @@ export class AutomationsController {
   }
 
   runNow(context: WorkspacePanelContextV5, definition: AutomationDefinition): Promise<void> {
+    if (workState(this.stateFor(context), definition.id).busy) return Promise.resolve();
     return this.mutate(context, {
       action: "run", automationId: definition.id, expectedRevision: definition.revision,
     }, "Automation queued");
   }
 
   setEnabled(context: WorkspacePanelContextV5, definition: AutomationDefinition, enabled: boolean): Promise<void> {
+    if (enabled && workState(this.stateFor(context), definition.id).blocked) return Promise.resolve();
     return this.mutate(context, {
       action: enabled ? "enable" : "pause", automationId: definition.id, expectedRevision: definition.revision,
     }, enabled ? "Automation enabled" : "Automation paused");
@@ -301,6 +400,7 @@ export class AutomationsController {
   selectDefinition(context: WorkspacePanelContextV5, id: string): void {
     const state = this.stateFor(context);
     if (navigate(context, state.showArchived === true, id, state.detailTab ?? "overview", state.filter)) return;
+    resetDetail(state);
     state.selectedId = id;
     state.workspaceActivity = false;
     delete state.confirmation;
@@ -317,6 +417,7 @@ export class AutomationsController {
         view: state.showArchived === true ? "archived" : null, tab: null });
       return;
     }
+    resetDetail(state);
     state.filter = filter;
     state.workspaceActivity = false;
     state.detailTab = "overview";
@@ -328,6 +429,7 @@ export class AutomationsController {
   showArchived(context: WorkspacePanelContextV5, archived: boolean): void {
     const state = this.stateFor(context);
     if (navigate(context, archived, undefined, "overview", state.filter)) return;
+    resetDetail(state);
     state.showArchived = archived;
     state.workspaceActivity = false;
     delete state.selectedId;
@@ -339,6 +441,7 @@ export class AutomationsController {
   showDetailTab(context: WorkspacePanelContextV5, tab: "overview" | "runs" | "configuration"): void {
     const state = this.stateFor(context);
     if (navigate(context, state.showArchived === true, state.selectedId, tab, state.filter)) return;
+    resetDetail(state);
     state.detailTab = tab;
     this.render(state);
   }
@@ -346,14 +449,118 @@ export class AutomationsController {
   showWorkspaceActivity(context: WorkspacePanelContextV5): void {
     const state = this.stateFor(context);
     if (navigate(context, state.showArchived === true, undefined, "activity", state.filter)) return;
+    resetDetail(state);
     state.workspaceActivity = true;
     delete state.confirmation;
     this.render(state);
   }
 
+  async loadHistory(context: WorkspacePanelContextV5, definition: AutomationDefinition): Promise<void> {
+    const state = this.stateFor(context);
+    const current = selectedDefinition(state, definition);
+    const previous = historyFor(state, definition);
+    if (this.connectedKey !== contextKey(context) || state.workspaceActivity === true || state.detailTab !== "runs"
+      || !current || previous?.pageRequest !== undefined || previous?.complete === true) return;
+    const runs = previous?.runs ?? state.snapshot?.runs.filter((run) => run.automationId === current.id) ?? [];
+    const beforeRunId = previous?.nextBeforeRunId ?? runs.at(-1)?.id;
+    const history: RunHistory = previous ?? { automationId: current.id, revision: current.revision, runs, complete: false };
+    const request = new AbortController();
+    history.pageRequest = request;
+    delete history.error;
+    state.history = history;
+    this.render(state);
+    try {
+      const page = await this.historyPage(context, current.id, beforeRunId, request.signal);
+      if (state.history !== history || !state.retained || this.connectedKey !== contextKey(context)) return;
+      if (page.nextBeforeRunId !== undefined && runs.some((run) => run.id === page.nextBeforeRunId)) {
+        throw new Error("History cursor did not advance");
+      }
+      history.runs = mergeRuns(history.runs, page.runs);
+      if (page.nextBeforeRunId === undefined) {
+        if (history.runs.length < (retainedRunCount(state.snapshot, current.id) ?? 0)) {
+          discardHistory(state);
+          this.render(state);
+          return;
+        }
+        history.complete = true;
+        delete history.nextBeforeRunId;
+      } else history.nextBeforeRunId = page.nextBeforeRunId;
+    } catch (error) {
+      history.error = errorMessage(error);
+    } finally {
+      delete history.pageRequest;
+      if (state.history === history) this.render(state);
+    }
+  }
+
+  private async historyPage(context: WorkspacePanelContextV5, automationId: string, beforeRunId: string | undefined, signal: AbortSignal) {
+    const page = await this.request(context, AUTOMATIONS_OPERATIONS.history, { contractVersion: AUTOMATIONS_CONTRACT_VERSION, automationId,
+      ...(beforeRunId === undefined ? {} : { beforeRunId }) }, parseAutomationHistory, signal);
+    if (page.runs.some((run) => run.automationId !== automationId || run.projectId !== context.workspace.projectId || run.workspaceId !== context.workspace.id)) {
+      throw new Error("History returned for a different automation or workspace");
+    }
+    return page;
+  }
+
+  private async refreshHistory(context: WorkspacePanelContextV5, state: AutomationPanelState, history: RunHistory, snapshot: AutomationSnapshot, previousCount: number | undefined): Promise<void> {
+    const recent = snapshot.runs.filter((run) => run.automationId === history.automationId);
+    const merged = mergeRuns(recent, history.runs);
+    const count = retainedRunCount(snapshot, history.automationId);
+    const added = merged.length - history.runs.length;
+    // New runs can age out of the workspace preview between polls. The old cursor skips that gap.
+    // A first history page can already include runs newer than the previous snapshot.
+    const overlaps = recent.some((row) => row.id === history.runs[0]?.id);
+    if (count !== undefined && (history.complete ? count !== merged.length : !overlaps && previousCount !== undefined && count > previousCount + added)) {
+      discardHistory(state);
+      return;
+    }
+    history.runs = merged;
+    // A long-running job can age out of the preview while the operator is paging.
+    const index = history.runs.findIndex((run, i) => i >= recent.length && ACTIVE_STATUSES.has(run.status));
+    const active = history.runs[index];
+    if (active && history.statusRequest?.runId === active.id) return;
+    history.statusRequest?.cancellation.abort();
+    delete history.statusRequest;
+    if (!active) { delete history.refreshError; return; }
+    const cancellation = new AbortController();
+    history.statusRequest = { runId: active.id, cancellation };
+    try {
+      const page = await this.historyPage(context, history.automationId, history.runs[index - 1]?.id, cancellation.signal);
+      if (state.history !== history || cancellation.signal.aborted) return;
+      const update = page.runs.find((run) => run.id === active.id);
+      if (!update) throw new Error("Active run missing from history response");
+      history.runs = history.runs.map((run) => run.id === active.id ? update : run);
+      delete history.refreshError;
+    } catch (error) {
+      if (state.history !== history || cancellation.signal.aborted) return;
+      history.refreshError = errorMessage(error);
+    } finally {
+      if (!cancellation.signal.aborted) delete history.statusRequest;
+    }
+    this.render(state);
+  }
+
+  attestStopped(context: WorkspacePanelContextV5, definition: AutomationDefinition, checked: boolean): void {
+    const state = this.stateFor(context);
+    const runId = definition.diagnostics?.blocker?.runId;
+    if (this.connectedKey !== contextKey(context) || runId === undefined || !canReconcile(state, definition)) return;
+    if (checked) state.attestation = { automationId: definition.id, expectedRevision: definition.revision, runId };
+    else delete state.attestation;
+    this.render(state);
+  }
+
+  async reconcile(context: WorkspacePanelContextV5, definition: AutomationDefinition): Promise<void> {
+    const state = this.stateFor(context);
+    if (this.connectedKey !== contextKey(context) || !canReconcile(state, definition) || !attested(state, definition)) return;
+    const attestation = state.attestation;
+    delete state.attestation;
+    await this.mutate(context, { action: "reconcile", ...attestation, confirmStopped: true },
+      "Run reconciled. This did not stop work or resume scheduling.");
+  }
+
   confirmLifecycle(context: WorkspacePanelContextV5, definition?: AutomationDefinition, action: "archive" | "delete" = "delete"): void {
     const state = this.stateFor(context);
-    if (definition) state.confirmation = { definition, action };
+    if (definition && !workState(state, definition.id).busy) state.confirmation = { definition, action };
     else delete state.confirmation;
     this.render(state);
   }
@@ -361,7 +568,7 @@ export class AutomationsController {
   async applyLifecycle(context: WorkspacePanelContextV5): Promise<void> {
     const state = this.stateFor(context);
     const confirmation = state.confirmation;
-    if (!confirmation || state.mutating) return;
+    if (!confirmation || state.mutating || workState(state, confirmation.definition.id).busy || !selectedDefinition(state, confirmation.definition)) return;
     if (confirmation.action === "delete") await this.delete(context, confirmation.definition);
     else await this.setArchived(context, confirmation.definition, true, confirmation.archiveSessions === true);
     delete state.confirmation;
@@ -383,6 +590,7 @@ export class AutomationsController {
     const definition = state.snapshot?.definitions.find((item) => item.id === batch.automationId);
     if (definition?.archivedAt === undefined) { state.error = "Automation is no longer archived; session batch stopped"; this.render(state); return; }
     if (batch.expectedRevision !== undefined && batch.expectedRevision !== definition.revision) { state.error = "Automation revision changed; inspect before starting a new archive pass"; this.render(state); return; }
+    if (workState(state, definition.id).busy) { state.error = "Cannot archive sessions with active or unconfirmed work"; this.render(state); return; }
     await this.archiveRecordedSessions(context, definition, batch.summary.continuationAfter ?? "");
   }
 
@@ -391,6 +599,7 @@ export class AutomationsController {
   }
 
   setArchived(context: WorkspacePanelContextV5, definition: AutomationDefinition, archived: boolean, archiveSessions = false): Promise<void> {
+    if (workState(this.stateFor(context), definition.id).busy) return Promise.resolve();
     if (archived && archiveSessions) return this.archiveRecordedSessions(context, definition);
     return this.mutate(context, {
       action: archived ? "archive" : "restore", automationId: definition.id, expectedRevision: definition.revision,
@@ -398,12 +607,13 @@ export class AutomationsController {
   }
 
   delete(context: WorkspacePanelContextV5, definition: AutomationDefinition): Promise<void> {
+    if (workState(this.stateFor(context), definition.id).busy) return Promise.resolve();
     return this.mutate(context, {
       action: "delete", automationId: definition.id, expectedRevision: definition.revision,
     }, "Automation deleted");
   }
 
-  cancelRun(context: WorkspacePanelContextV5, run: AutomationRun): Promise<void> {
+  cancelRun(context: WorkspacePanelContextV5, run: Pick<AutomationRun, "automationId" | "id">): Promise<void> {
     return this.mutate(context, {
       action: "cancel", automationId: run.automationId, runId: run.id,
     }, "Cancellation requested; inspect for settlement");
@@ -512,9 +722,9 @@ export class AutomationsController {
     }
   }
 
-  private async request<T>(context: WorkspacePanelContextV5, operation: string, input: JsonValue, parser: (value: unknown) => T): Promise<T> {
+  private async request<T>(context: WorkspacePanelContextV5, operation: string, input: JsonValue, parser: (value: unknown) => T, signal: AbortSignal): Promise<T> {
     if (context.peer?.request === undefined) throw new Error("Automations backend is unavailable on this machine");
-    const envelope = parseAutomationEnvelope(await context.peer.request(operation, input));
+    const envelope = parseAutomationEnvelope(await context.peer.request(operation, input, { signal }));
     if (!envelope.ok) throw new AutomationDomainError(envelope.error.code, envelope.error.message);
     return parser(envelope.value);
   }
@@ -536,12 +746,24 @@ export class AutomationsController {
   private invalidateConnectedRequest(): void {
     if (this.connectedKey === undefined) return;
     const state = this.states.get(this.connectedKey);
-    if (state !== undefined) { state.archiveCancellation?.abort(new Error("Session archive view disconnected; inspect before retrying")); this.detachRequest(state); delete state.confirmation; }
+    if (!state) return;
+    state.archiveCancellation?.abort(new Error("Session archive view disconnected; inspect before retrying"));
+    if (state.targetDiscovery) {
+      state.targetDiscovery.abort();
+      delete state.targetDiscovery;
+      state.targetError = "Target discovery was interrupted. The current workspace is still available.";
+    }
+    this.detachRequest(state);
+    resetDetail(state);
+    delete state.confirmation;
   }
 
   private detachRequest(state: AutomationPanelState): void {
     state.requestSequence += 1;
-    state.targetSequence += 1;
+    state.snapshotValid = false;
+    state.snapshotCancellation?.abort();
+    delete state.snapshotCancellation;
+    delete state.attestation;
     state.request = undefined;
   }
 
@@ -558,11 +780,11 @@ export class AutomationsController {
       const oldest: string | undefined = this.states.keys().next().value;
       if (oldest !== undefined) {
         const state = this.states.get(oldest);
-        if (state !== undefined) { state.retained = false; state.requestSequence += 1; }
+        if (state !== undefined) { state.retained = false; this.detachRequest(state); resetDetail(state); }
         this.states.delete(oldest);
       }
     }
-    const created: AutomationPanelState = { context, loading: false, mutating: false, error: undefined, notice: undefined, targetSequence: 0, retained: true, requestSequence: 0, request: undefined };
+    const created: AutomationPanelState = { context, snapshotValid: false, loading: false, mutating: false, error: undefined, notice: undefined, retained: true, requestSequence: 0, request: undefined };
     this.states.set(key, created);
     return created;
   }
@@ -602,8 +824,79 @@ export class AutomationDomainError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }
 
+function selectedDefinition(state: AutomationPanelState, expected?: AutomationDefinition): AutomationDefinition | undefined {
+  const current = state.snapshot?.definitions.find((item) => item.id === state.selectedId);
+  if (current?.projectId !== state.context.workspace.projectId || current.workspaceId !== state.context.workspace.id) return undefined;
+  if (expected && (expected.id !== current.id || expected.revision !== current.revision
+    || expected.projectId !== current.projectId || expected.workspaceId !== current.workspaceId)) return undefined;
+  return current;
+}
+
+function retainedRunCount(snapshot: AutomationSnapshot | undefined, automationId: string): number | undefined {
+  const statistics = snapshot?.costStatistics;
+  return statistics && (statistics.find((entry) => entry.automationId === automationId)?.count ?? 0);
+}
+
+function mergeRuns(newer: AutomationRun[], older: AutomationRun[]): AutomationRun[] {
+  const ids = new Set(newer.map((run) => run.id));
+  return [...newer, ...older.filter((run) => !ids.has(run.id))];
+}
+
+function discardHistory(state: AutomationPanelState): void {
+  state.history?.pageRequest?.abort();
+  state.history?.statusRequest?.cancellation.abort();
+  delete state.history;
+}
+
+function resetDetail(state: AutomationPanelState): void {
+  delete state.attestation;
+  discardHistory(state);
+}
+
+export function historyFor(state: AutomationPanelState, definition: AutomationDefinition): RunHistory | undefined {
+  const history = state.history;
+  return history?.automationId === definition.id && history.revision === definition.revision ? history : undefined;
+}
+
+export function reconciliationPrerequisite(definition: AutomationDefinition): string | undefined {
+  if (definition.diagnostics?.blocker?.ambiguousSession === true) return "Conflicting session identities. Reconciliation is unavailable; inspect Sessions.";
+  if (definition.archivedAt !== undefined) return "Reconciliation requires an unarchived automation.";
+  if (definition.enabled || definition.nextRunAt !== undefined) return "Pause scheduling before reconciling.";
+  if (definition.diagnostics?.activeRunId !== undefined) return "Wait for active or queued work to settle before reconciling.";
+  return undefined;
+}
+
+export function canReconcile(state: AutomationPanelState, definition: AutomationDefinition): boolean {
+  const current = selectedDefinition(state, definition);
+  const runId = definition.diagnostics?.blocker?.runId;
+  return !state.mutating && state.snapshotValid && state.workspaceActivity !== true && (state.detailTab ?? "overview") === "overview"
+    && current !== undefined && reconciliationPrerequisite(current) === undefined
+    && runId !== undefined && runId.length > 0 && current.diagnostics?.blocker?.runId === runId;
+}
+
+export function attested(state: AutomationPanelState, definition: AutomationDefinition): boolean {
+  const attestation = state.attestation;
+  return attestation?.automationId === definition.id && attestation.expectedRevision === definition.revision
+    && attestation.runId === definition.diagnostics?.blocker?.runId;
+}
+
+export function workState(state: AutomationPanelState, automationId: string) {
+  const diagnostics = state.snapshot?.definitions.find((item) => item.id === automationId)?.diagnostics;
+  // Legacy hosts only expose recent runs. A historical unknown must never override current diagnostics.
+  const legacy = diagnostics === undefined ? state.snapshot?.runs.filter((run) => run.automationId === automationId) ?? [] : [];
+  const blocked = diagnostics?.blocker !== undefined || legacy.some((run) => run.status === "unknown");
+  return { blocked, busy: blocked || diagnostics?.activeRunId !== undefined || legacy.some((run) => ACTIVE_STATUSES.has(run.status)) };
+}
+
+export function activeRunCount(snapshot: AutomationSnapshot | undefined): number {
+  if (!snapshot) return 0;
+  const active = new Set(snapshot.runs.filter((run) => ACTIVE_STATUSES.has(run.status)).map((run) => run.id));
+  for (const item of snapshot.definitions) if (item.diagnostics?.activeRunId !== undefined) active.add(item.diagnostics.activeRunId);
+  return active.size;
+}
+
 export function hasActiveRuns(snapshot: AutomationSnapshot | undefined): boolean {
-  return snapshot?.runs.some((run) => ACTIVE_STATUSES.has(run.status)) ?? false;
+  return activeRunCount(snapshot) > 0;
 }
 
 export function availableThinkingLevels(snapshot: AutomationSnapshot | undefined, policy: AutomationModelPolicy): readonly string[] {

@@ -1,3 +1,4 @@
+import type { AutomationDiagnostics, AutomationEvent } from "../browser/contracts.js";
 import { parseWatch, type WatchState } from "../browser/watch.js";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -85,13 +86,19 @@ interface AttemptRow {
   usage_json: string | null;
 }
 
+export interface AutomationDefinitionListOptions {
+  limit: number;
+  afterId?: string;
+}
+
 export interface AutomationRunListOptions {
   automationId?: string;
   limit?: number;
+  beforeRunId?: string;
 }
 
 export class AutomationStoreConflictError extends Error {
-  constructor(readonly kind: "duplicate-name" | "revision" | "active-run" | "unconfirmed-run" | "archived", message: string) {
+  constructor(readonly kind: "duplicate-name" | "revision" | "active-run" | "unconfirmed-run" | "archived" | "cursor", message: string) {
     super(message);
   }
 }
@@ -105,7 +112,7 @@ export class AutomationStore {
     try {
       this.db.exec("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
       if (path !== ":memory:") this.db.exec("PRAGMA journal_mode = WAL;");
-      this.migrate();
+      this.db.transaction(() => { this.migrate(); })();
     } catch (error) {
       this.db.close();
       throw error;
@@ -116,20 +123,30 @@ export class AutomationStore {
     if (this.db.open) this.db.close();
   }
 
-  listDefinitions(projectId: string, workspaceId: string): AutomationDefinition[] {
-    const rows = this.db.prepare<[string, string], AutomationRow>(`
-      SELECT * FROM automations
-      WHERE project_id = ? AND workspace_id = ? AND deleted_at IS NULL
-      ORDER BY name COLLATE NOCASE, created_at
-    `).all(projectId, workspaceId);
-    return rows.map(automationFromRow);
+  listDefinitions(projectId: string, workspaceId: string, options?: AutomationDefinitionListOptions): AutomationDefinition[] {
+    const filter = "project_id = ? AND workspace_id = ? AND deleted_at IS NULL";
+    if (options === undefined) {
+      return this.db.prepare<[string, string], AutomationRow>(`
+        SELECT * FROM automations WHERE ${filter} ORDER BY name COLLATE NOCASE, created_at
+      `).all(projectId, workspaceId).map(automationFromRow);
+    }
+    const { afterId } = options;
+    if (afterId !== undefined && !this.db.prepare(`SELECT 1 FROM automations WHERE ${filter} AND id = ?`).get(projectId, workspaceId, afterId)) {
+      throw new AutomationStoreConflictError("cursor", "Automation definition cursor not found");
+    }
+    const limit = Number.isSafeInteger(options.limit) ? Math.min(Math.max(options.limit, 1), 500) : 1;
+    return this.db.prepare<SQLInputValue[], AutomationRow>(`
+      SELECT * FROM automations WHERE ${filter} ${afterId === undefined ? "" : "AND id > ?"}
+      ORDER BY id ASC LIMIT ?
+    `).all(projectId, workspaceId, ...(afterId === undefined ? [] : [afterId]), limit).map(automationFromRow);
   }
 
-  definitionScopes(): { projectId: string; workspaceId: string }[] {
-    return this.db.prepare<[], { projectId: string; workspaceId: string }>(`
+  definitionScopes(path?: string): { projectId: string; workspaceId: string }[] {
+    return this.db.prepare<string[], { projectId: string; workspaceId: string }>(`
       SELECT DISTINCT project_id AS projectId, workspace_id AS workspaceId FROM automations
-      WHERE deleted_at IS NULL ORDER BY project_id, workspace_id
-    `).all();
+      WHERE deleted_at IS NULL ${path === undefined ? "" : "AND workspace_path = ?"}
+      ORDER BY project_id, workspace_id
+    `).all(...(path === undefined ? [] : [path]));
   }
 
   getDefinition(id: string): AutomationDefinition | undefined {
@@ -147,78 +164,96 @@ export class AutomationStore {
 
   insertDefinition(definition: AutomationDefinition): AutomationDefinition {
     try {
-      this.db.prepare(`
-        INSERT INTO automations (
-          id, project_id, workspace_id, workspace_path, name, description, prompt, enabled,
-          revision, tested_revision, trigger_json, model_json, thinking_json, timeout_ms,
-          abort_grace_ms, next_run_at, created_at, updated_at, archived_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        definition.id,
-        definition.projectId,
-        definition.workspaceId,
-        definition.workspacePath,
-        definition.name,
-        definition.description ?? null,
-        definition.prompt,
-        definition.enabled ? 1 : 0,
-        definition.revision,
-        definition.testedRevision ?? null,
-        stringify(definition.trigger),
-        stringify(definition.model),
-        stringify(definition.thinking),
-        definition.timeoutMs,
-        definition.abortGraceMs,
-        definition.nextRunAt ?? null,
-        definition.createdAt,
-        definition.updatedAt,
-        definition.archivedAt ?? null,
-      );
+      this.db.transaction(() => {
+        this.db.prepare(`
+          INSERT INTO automations (
+            id, project_id, workspace_id, workspace_path, name, description, prompt, enabled,
+            revision, tested_revision, trigger_json, model_json, thinking_json, timeout_ms,
+            abort_grace_ms, next_run_at, created_at, updated_at, archived_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          definition.id,
+          definition.projectId,
+          definition.workspaceId,
+          definition.workspacePath,
+          definition.name,
+          definition.description ?? null,
+          definition.prompt,
+          definition.enabled ? 1 : 0,
+          definition.revision,
+          definition.testedRevision ?? null,
+          stringify(definition.trigger),
+          stringify(definition.model),
+          stringify(definition.thinking),
+          definition.timeoutMs,
+          definition.abortGraceMs,
+          definition.nextRunAt ?? null,
+          definition.createdAt,
+          definition.updatedAt,
+          definition.archivedAt ?? null,
+        );
+        this.recordEvent(definition.id, definition.createdAt, "operator", definition.enabled ? "activated" : "draft");
+      })();
     } catch (error) {
       throw translateConstraint(error, `An automation named "${definition.name}" already exists`);
     }
     return definition;
   }
 
-  replaceDefinition(definition: AutomationDefinition, expectedRevision: number): AutomationDefinition {
+  replaceDefinition(definition: AutomationDefinition, expectedRevision: number, change?: "edit" | "toggle"): AutomationDefinition {
     try {
-      const result = this.db.prepare(`
-        UPDATE automations SET
-          workspace_path = ?, name = ?, description = ?, prompt = ?, enabled = ?, revision = ?,
-          tested_revision = ?, trigger_json = ?, model_json = ?, thinking_json = ?, timeout_ms = ?,
-          abort_grace_ms = ?, next_run_at = ?, updated_at = ?, watch_state = ?
-        WHERE id = ? AND project_id = ? AND workspace_id = ? AND revision = ? AND deleted_at IS NULL
-      `).run(
-        definition.workspacePath,
-        definition.name,
-        definition.description ?? null,
-        definition.prompt,
-        definition.enabled ? 1 : 0,
-        definition.revision,
-        definition.testedRevision ?? null,
-        stringify(definition.trigger),
-        stringify(definition.model),
-        stringify(definition.thinking),
-        definition.timeoutMs,
-        definition.abortGraceMs,
-        definition.nextRunAt ?? null,
-        definition.updatedAt,
-        definition.watchState ? stringify(definition.watchState) : null,
-        definition.id,
-        definition.projectId,
-        definition.workspaceId,
-        expectedRevision,
-      );
-      if (result.changes !== 1) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
+      this.db.transaction(() => {
+        const current = this.getDefinitionScoped(definition.id, definition.projectId, definition.workspaceId);
+        if (current?.revision !== expectedRevision) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
+        if (change === "toggle" && current.enabled === definition.enabled) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
+        if (definition.enabled && this.hasUnknownRun(definition.id)) throw new AutomationStoreConflictError("unconfirmed-run", "Automation blocked by unconfirmed work; inspect Sessions before enabling it");
+        const result = this.db.prepare(`
+          UPDATE automations SET
+            workspace_path = ?, name = ?, description = ?, prompt = ?, enabled = ?, revision = ?,
+            tested_revision = ?, trigger_json = ?, model_json = ?, thinking_json = ?, timeout_ms = ?,
+            abort_grace_ms = ?, next_run_at = ?, updated_at = ?, watch_state = ?
+          WHERE id = ? AND project_id = ? AND workspace_id = ? AND revision = ? AND deleted_at IS NULL
+        `).run(
+          definition.workspacePath,
+          definition.name,
+          definition.description ?? null,
+          definition.prompt,
+          definition.enabled ? 1 : 0,
+          definition.revision,
+          definition.testedRevision ?? null,
+          stringify(definition.trigger),
+          stringify(definition.model),
+          stringify(definition.thinking),
+          definition.timeoutMs,
+          definition.abortGraceMs,
+          definition.nextRunAt ?? null,
+          definition.updatedAt,
+          definition.watchState ? stringify(definition.watchState) : null,
+          definition.id,
+          definition.projectId,
+          definition.workspaceId,
+          expectedRevision,
+        );
+        if (result.changes !== 1) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
+        if (change === "edit" || (change === undefined && definition.revision !== current.revision)) {
+          this.recordEvent(definition.id, definition.updatedAt, "operator", definition.enabled ? "edited_enabled" : "edited_paused");
+        } else if (definition.enabled !== current.enabled) {
+          this.recordEvent(definition.id, definition.updatedAt, "operator", definition.enabled ? "enabled" : "paused");
+        }
+      })();
     } catch (error) {
       throw translateConstraint(error, `An automation named "${definition.name}" already exists`);
     }
     return definition;
   }
 
-  archiveDefinition(id: string, projectId: string, workspaceId: string, at: string): boolean {
+  archiveDefinition(id: string, projectId: string, workspaceId: string, at: string, expectedRevision?: number): boolean {
     return this.db.transaction(() => {
+      const current = this.getDefinitionScoped(id, projectId, workspaceId);
+      if (!current) return false;
+      if (expectedRevision !== undefined && current.revision !== expectedRevision) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
       if (this.hasActiveRun(id)) throw new AutomationStoreConflictError("active-run", "Cannot delete an automation while it has an active run");
+      if (this.hasUnknownRun(id)) throw new AutomationStoreConflictError("unconfirmed-run", "Cannot delete an automation with unconfirmed work; inspect Sessions first");
       const result = this.db.prepare(`
         UPDATE automations SET enabled = 0, deleted_at = ?, updated_at = ?
         WHERE id = ? AND project_id = ? AND workspace_id = ? AND deleted_at IS NULL
@@ -240,6 +275,7 @@ export class AutomationStore {
       if (result.changes !== 1) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
       const saved = this.getDefinitionScoped(id, projectId, workspaceId);
       if (!saved) throw new Error("Automation disappeared after archive change");
+      this.recordEvent(id, at, "operator", archived ? "archived" : "restored");
       return saved;
     })();
   }
@@ -253,22 +289,24 @@ export class AutomationStore {
     return rows.map(automationFromRow);
   }
 
-  settleWatch(definition: AutomationDefinition, state: WatchState, fire: boolean, next: string | undefined, runId: string): void {
+  settleWatch(definition: AutomationDefinition, state: WatchState, fire: boolean, next: string | undefined, runId: string, at = state.checkedAt): void {
     this.db.transaction(() => {
       if (this.hasActiveRun(definition.id) || this.hasUnknownRun(definition.id)) return;
       const result = this.db.prepare(`UPDATE automations SET watch_state = ?, next_run_at = ?, enabled = ?, updated_at = ?
         WHERE id = ? AND revision = ? AND enabled = 1 AND next_run_at = ? AND archived_at IS NULL AND deleted_at IS NULL`)
-        .run(stringify(fire && next === undefined ? { ...state, triggeredAt: state.checkedAt } : state), next ?? null, next !== undefined ? 1 : 0, state.checkedAt, definition.id, definition.revision, definition.nextRunAt ?? null);
-      if (result.changes === 1 && fire) {
+        .run(stringify(fire && next === undefined ? { ...state, triggeredAt: state.checkedAt } : state), next ?? null, next !== undefined ? 1 : 0, at, definition.id, definition.revision, definition.nextRunAt ?? null);
+      if (result.changes !== 1) return;
+      if (fire) {
         this.insertRun(runFromDefinition(definition, { id: runId, source: "scheduled", scheduledFor: definition.nextRunAt ?? state.checkedAt, queuedAt: state.checkedAt, status: "queued" }));
       }
+      if (next === undefined) this.recordEvent(definition.id, at, "scheduler", fire ? "watch_triggered" : "watch_expired", fire ? runId : undefined);
     })();
   }
 
   claimScheduledOccurrence(definition: AutomationDefinition, nextRunAt: string | undefined, now: string, runId: string): AutomationRun {
     return this.db.transaction(() => {
       const current = this.getDefinition(definition.id);
-      if (current === undefined || current.archivedAt !== undefined || !current.enabled || current.revision !== definition.revision || current.nextRunAt !== definition.nextRunAt) {
+      if (current === undefined || current.archivedAt !== undefined || !current.enabled || current.revision !== definition.revision || current.nextRunAt === undefined || current.nextRunAt !== definition.nextRunAt) {
         throw new Error("Automation schedule changed before the occurrence could be claimed");
       }
       const overlapping = this.hasActiveRun(definition.id) || this.hasUnknownRun(definition.id);
@@ -285,6 +323,7 @@ export class AutomationStore {
         UPDATE automations SET next_run_at = ?, enabled = ?, updated_at = ?
         WHERE id = ? AND revision = ? AND next_run_at = ?
       `).run(nextRunAt ?? null, nextRunAt === undefined ? 0 : 1, now, definition.id, definition.revision, definition.nextRunAt ?? null);
+      if (nextRunAt === undefined) this.recordEvent(definition.id, now, "scheduler", current.trigger.type === "once" ? "once_consumed" : "schedule_ended", runId);
       return run;
     })();
   }
@@ -304,24 +343,32 @@ export class AutomationStore {
 
   listQueuedRuns(limit = 20): AutomationRun[] {
     const rows = this.db.prepare<[number], RunRow>(`
-      SELECT * FROM automation_runs WHERE status = 'queued' ORDER BY queued_at LIMIT ?
+      SELECT * FROM automation_runs q WHERE status = 'queued' AND NOT EXISTS (
+        SELECT 1 FROM automation_runs b WHERE b.automation_id = q.automation_id AND b.status = 'unknown' AND b.reconciled_at IS NULL
+      ) ORDER BY queued_at LIMIT ?
     `).all(limit);
     return rows.map((row) => this.runFromRow(row));
   }
 
   listRuns(projectId: string, workspaceId: string, options: AutomationRunListOptions = {}): AutomationRun[] {
     const limit = Math.min(Math.max(options.limit ?? 200, 1), 500);
-    const rows = options.automationId === undefined
-      ? this.db.prepare<[string, string, number], RunRow>(`
-          SELECT * FROM automation_runs
-          WHERE project_id = ? AND workspace_id = ?
-          ORDER BY queued_at DESC LIMIT ?
-        `).all(projectId, workspaceId, limit)
-      : this.db.prepare<[string, string, string, number], RunRow>(`
-          SELECT * FROM automation_runs
-          WHERE project_id = ? AND workspace_id = ? AND automation_id = ?
-          ORDER BY queued_at DESC LIMIT ?
-        `).all(projectId, workspaceId, options.automationId, limit);
+    let filter = "project_id = ? AND workspace_id = ?";
+    const bindings = [projectId, workspaceId];
+    if (options.automationId !== undefined) {
+      filter += " AND automation_id = ?";
+      bindings.push(options.automationId);
+    }
+    if (options.beforeRunId !== undefined) {
+      const cursor = this.db.prepare<string[], { queued_at: string }>(`
+        SELECT queued_at FROM automation_runs WHERE ${filter} AND id = ?
+      `).get(...bindings, options.beforeRunId);
+      if (!cursor) throw new AutomationStoreConflictError("cursor", "Automation run cursor not found");
+      filter += " AND (queued_at, id) < (?, ?)";
+      bindings.push(cursor.queued_at, options.beforeRunId);
+    }
+    const rows = this.db.prepare<SQLInputValue[], RunRow>(`
+      SELECT * FROM automation_runs WHERE ${filter} ORDER BY queued_at DESC, id DESC LIMIT ?
+    `).all(...bindings, limit);
     return rows.map((row) => this.runFromRow(row));
   }
 
@@ -365,7 +412,11 @@ export class AutomationStore {
 
   markRunStarting(runId: string, attemptId: string, at: string): AutomationRun | undefined {
     return this.db.transaction(() => {
-      const result = this.db.prepare("UPDATE automation_runs SET status = 'starting' WHERE id = ? AND status = 'queued'").run(runId);
+      const result = this.db.prepare(`
+        UPDATE automation_runs SET status = 'starting' WHERE id = ? AND status = 'queued' AND NOT EXISTS (
+          SELECT 1 FROM automation_runs b WHERE b.automation_id = automation_runs.automation_id AND b.status = 'unknown' AND b.reconciled_at IS NULL
+        )
+      `).run(runId);
       if (result.changes !== 1) return undefined;
       this.db.prepare(`
         INSERT INTO automation_attempts (id, run_id, attempt_number, status, started_at)
@@ -381,7 +432,7 @@ export class AutomationStore {
     actualThinkingLevel?: string;
     startedAt: string;
     deadlineAt: string;
-  }): AutomationRun {
+  }): AutomationRun | undefined {
     return this.db.transaction(() => {
       const result = this.db.prepare(`
         UPDATE automation_runs SET status = CASE WHEN status = 'starting' THEN 'running' ELSE status END,
@@ -395,30 +446,112 @@ export class AutomationStore {
         input.deadlineAt,
         runId,
       );
-      if (result.changes === 1) {
-        this.db.prepare(`
-          UPDATE automation_attempts SET status = CASE WHEN status = 'starting' THEN 'running' ELSE status END,
-            session_id = ?, started_at = ?
-          WHERE run_id = ? AND attempt_number = 1 AND status IN ('starting', 'aborting')
-        `).run(input.sessionId, input.startedAt, runId);
-      }
+      if (result.changes !== 1) return undefined;
+      this.db.prepare(`
+        UPDATE automation_attempts SET status = CASE WHEN status = 'starting' THEN 'running' ELSE status END,
+          session_id = ?, started_at = ?
+        WHERE run_id = ? AND attempt_number = 1 AND status IN ('starting', 'aborting')
+      `).run(input.sessionId, input.startedAt, runId);
       return this.requireRun(runId);
     })();
   }
 
-  recordSession(runId: string, sessionId: string): void {
+  recordSession(runId: string, sessionId: string, at = new Date().toISOString()): void {
     this.db.transaction(() => {
+      const late = this.db.prepare<[string, string], { automation_id: string }>(`
+        SELECT automation_id FROM automation_runs WHERE id = ? AND status = 'unknown'
+          AND reconciled_at IS NULL AND session_id IS NOT ?
+      `).get(runId, sessionId);
       this.db.prepare("UPDATE automation_runs SET session_id = ? WHERE id = ?").run(sessionId, runId);
       this.db.prepare("UPDATE automation_attempts SET session_id = ? WHERE run_id = ?").run(sessionId, runId);
+      // A confirmation made before the session became known must not apply to it.
+      if (late) {
+        this.db.prepare("UPDATE automations SET revision = revision + 1, updated_at = ? WHERE id = ?").run(at, late.automation_id);
+        this.recordEvent(late.automation_id, at, "recovery", "session_identified", runId);
+      }
     })();
   }
 
-  hasUnknownRun(automationId: string): boolean {
-    return this.db.prepare("SELECT 1 FROM automation_runs WHERE automation_id = ? AND status = 'unknown' LIMIT 1").get(automationId) !== undefined;
+  private blockingRun(automationId: string) {
+    return this.db.prepare<[string], Pick<RunRow, "id" | "reason" | "project_id" | "workspace_id"> & { at: string }>(`
+      SELECT id, reason, project_id, workspace_id, COALESCE(completed_at, queued_at) AS at
+      FROM automation_runs WHERE automation_id = ? AND status = 'unknown' AND reconciled_at IS NULL
+      ORDER BY at DESC, id DESC LIMIT 1
+    `).get(automationId);
   }
 
-  private pauseUnconfirmed(automationId: string): void {
-    this.db.prepare("UPDATE automations SET enabled = 0, next_run_at = NULL, tested_revision = NULL WHERE id = ?").run(automationId);
+  /** The saved origin is a verification target, never an automation-created session to archive. */
+  private verificationSession(runId: string): { sessionId?: string; ambiguousSession?: boolean } {
+    const identities = this.db.prepare<[string, string, string], { sessionId: string }>(`
+      WITH identities(session_id) AS (
+        SELECT session_id FROM automation_runs WHERE id = ?
+        UNION ALL SELECT session_id FROM automation_attempts WHERE run_id = ?
+        UNION ALL SELECT json_extract(trigger_json, '$.originSessionId') FROM automation_runs
+          WHERE id = ? AND json_extract(trigger_json, '$.type') = 'watch'
+      )
+      SELECT DISTINCT session_id AS sessionId FROM identities WHERE session_id IS NOT NULL LIMIT 2
+    `).all(runId, runId, runId);
+    if (identities.length > 1) return { ambiguousSession: true };
+    return identities[0] ?? {};
+  }
+
+  hasUnknownRun(automationId: string): boolean {
+    return this.blockingRun(automationId) !== undefined;
+  }
+
+  diagnostics(automationId: string): AutomationDiagnostics {
+    const events = this.db.prepare<[string], Omit<AutomationEvent, "runId"> & { run_id: string | null }>(`
+      SELECT at, reason, source, revision, run_id FROM automation_events
+      WHERE automation_id = ? ORDER BY id DESC LIMIT 10
+    `).all(automationId);
+    const diagnostics: AutomationDiagnostics = {
+      history: events.map(({ run_id, ...event }) => run_id === null ? event : { ...event, runId: run_id }),
+    };
+    const blocker = this.blockingRun(automationId);
+    if (blocker) {
+      diagnostics.blocker = { runId: blocker.id, at: blocker.at, ...this.verificationSession(blocker.id) };
+      if (blocker.reason !== null) diagnostics.blocker.reason = blocker.reason;
+    }
+    const activeRunId = this.activeRunId(automationId);
+    if (activeRunId !== undefined) diagnostics.activeRunId = activeRunId;
+    return diagnostics;
+  }
+
+  reconcile(id: string, projectId: string, workspaceId: string, expectedRevision: number, runId: string, at: string, verifiedSessionId?: string): AutomationDefinition {
+    return this.db.transaction(() => {
+      const current = this.getDefinitionScoped(id, projectId, workspaceId);
+      if (current?.revision !== expectedRevision) throw new AutomationStoreConflictError("revision", "Automation was changed by another client");
+      if (current.enabled || current.nextRunAt !== undefined || current.archivedAt !== undefined) {
+        throw new AutomationStoreConflictError("unconfirmed-run", "Reconciliation requires a paused, unarchived automation");
+      }
+      if (this.hasActiveRun(id)) throw new AutomationStoreConflictError("active-run", "Cannot reconcile while an automation has active or queued work");
+      const blocker = this.blockingRun(id);
+      if (blocker?.project_id !== projectId || blocker.workspace_id !== workspaceId || blocker.id !== runId) {
+        throw new AutomationStoreConflictError("unconfirmed-run", "Run is not the current unconfirmed blocker; inspect before retrying");
+      }
+      // A late session creation can change the recorded identity during an async host check.
+      const identity = this.verificationSession(runId);
+      if (identity.ambiguousSession === true) throw new AutomationStoreConflictError("unconfirmed-run", "Cannot reconcile ambiguous session identities for the blocking run");
+      if (identity.sessionId !== verifiedSessionId) throw new AutomationStoreConflictError("unconfirmed-run", "Blocking session changed; inspect and verify again");
+      this.db.prepare("UPDATE automation_runs SET reconciled_at = ? WHERE id = ?").run(at, runId);
+      this.db.prepare(`UPDATE automations SET revision = revision + 1, tested_revision = NULL, updated_at = ? WHERE id = ?`).run(at, id);
+      this.recordEvent(id, at, "operator", "reconciled", runId);
+      const saved = this.getDefinitionScoped(id, projectId, workspaceId);
+      if (!saved) throw new Error("Automation disappeared after reconciliation");
+      return saved;
+    })();
+  }
+
+  private recordEvent(id: string, at: string, source: "operator" | "scheduler" | "recovery", reason: string, runId?: string): void {
+    this.db.prepare(`
+      INSERT INTO automation_events (automation_id, revision, at, source, reason, run_id)
+      SELECT id, revision, ?, ?, ?, ? FROM automations WHERE id = ?
+    `).run(at, source, reason, runId ?? null, id);
+  }
+
+  private pauseUnconfirmed(id: string, runId: string, at: string, source: "scheduler" | "recovery", reason: "execution_unconfirmed" | "daemon_restart"): void {
+    this.db.prepare("UPDATE automations SET enabled = 0, next_run_at = NULL, tested_revision = NULL, updated_at = ? WHERE id = ?").run(at, id);
+    this.recordEvent(id, at, source, reason, runId);
   }
 
   requestCancellation(runId: string, kind: "user" | "timeout", at: string): AutomationRun {
@@ -479,7 +612,10 @@ export class AutomationStore {
         input.usage === undefined ? null : stringify(input.usage),
         runId,
       );
-      if (input.status === "unknown") this.pauseUnconfirmed(current.automationId);
+      if (input.status === "unknown") {
+        if (input.reason === "daemon_restart") this.pauseUnconfirmed(current.automationId, runId, input.completedAt, "recovery", "daemon_restart");
+        else this.pauseUnconfirmed(current.automationId, runId, input.completedAt, "scheduler", "execution_unconfirmed");
+      }
       if (input.status === "completed" && current.source === "manual") {
         this.db.prepare(`
           UPDATE automations SET tested_revision = ?, updated_at = ?
@@ -506,21 +642,32 @@ export class AutomationStore {
             error = 'The session daemon restarted before attempt completion could be confirmed'
           WHERE run_id = ? AND status IN ('starting', 'running', 'aborting')
         `).run(at, row.id);
+        this.pauseUnconfirmed(row.automation_id, row.id, at, "recovery", "daemon_restart");
       }
-      // Also fence unknown rows inherited from earlier versions.
-      for (const row of this.db.prepare<[], { automation_id: string }>("SELECT DISTINCT automation_id FROM automation_runs WHERE status = 'unknown'").all()) this.pauseUnconfirmed(row.automation_id);
+      // Only record a legacy fence if recovery actually changes the definition now.
+      const unsafe = this.db.prepare<[], { id: string }>(`
+        SELECT DISTINCT a.id FROM automation_runs r JOIN automations a ON a.id = r.automation_id
+        WHERE r.status = 'unknown' AND r.reconciled_at IS NULL AND a.deleted_at IS NULL
+          AND (a.enabled = 1 OR a.next_run_at IS NOT NULL OR a.tested_revision IS NOT NULL)
+      `).all();
+      for (const { id } of unsafe) {
+        const blocker = this.blockingRun(id);
+        if (blocker) this.pauseUnconfirmed(id, blocker.id, at, "recovery", "execution_unconfirmed");
+      }
       return rows.map((row) => this.requireRun(row.id));
     })();
   }
 
-  hasActiveRun(automationId: string): boolean {
+  private activeRunId(automationId: string): string | undefined {
     const placeholders = ACTIVE_RUN_STATUSES.map(() => "?").join(", ");
-    const row = this.db.prepare<SQLInputValue[], { found: number }>(`
-      SELECT 1 AS found FROM automation_runs
-      WHERE automation_id = ? AND status IN (${placeholders}) LIMIT 1
-    `).get(automationId, ...ACTIVE_RUN_STATUSES);
-    // Unknown outcomes fence future execution, but do not prevent soft deletion.
-    return row !== undefined;
+    return this.db.prepare<SQLInputValue[], { id: string }>(`
+      SELECT id FROM automation_runs WHERE automation_id = ? AND status IN (${placeholders})
+      ORDER BY queued_at DESC, id DESC LIMIT 1
+    `).get(automationId, ...ACTIVE_RUN_STATUSES)?.id;
+  }
+
+  hasActiveRun(automationId: string): boolean {
+    return this.activeRunId(automationId) !== undefined;
   }
 
   private insertRun(run: AutomationRun): void {
@@ -575,9 +722,9 @@ export class AutomationStore {
     `);
     const current = this.db.prepare<[], { version: number | null }>("SELECT MAX(version) AS version FROM automation_schema").get();
     if (current === undefined) throw new Error("Could not read automations database schema version");
-    if ((current.version ?? 0) > 3) throw new Error(`Unsupported automations database schema: ${String(current.version)}`);
-    if ((current.version ?? 0) === 3) return;
-    if ((current.version ?? 0) === 0) this.db.transaction(() => {
+    if ((current.version ?? 0) > 4) throw new Error(`Unsupported automations database schema: ${String(current.version)}`);
+    if (current.version === 4) return;
+    if ((current.version ?? 0) === 0) {
       this.db.exec(`
         CREATE TABLE automations (
           id TEXT PRIMARY KEY,
@@ -657,19 +804,39 @@ export class AutomationStore {
         ) STRICT;
         INSERT INTO automation_schema(version, applied_at) VALUES (1, datetime('now'));
       `);
-    })();
-    if ((current.version ?? 0) < 2) this.db.transaction(() => {
+    }
+    if ((current.version ?? 0) < 2) {
       this.db.exec(`
         ALTER TABLE automations ADD COLUMN archived_at TEXT;
         INSERT INTO automation_schema(version, applied_at) VALUES (2, datetime('now'));
       `);
-    })();
-    this.db.transaction(() => {
+    }
+    if ((current.version ?? 0) < 3) {
       this.db.exec(`
         ALTER TABLE automations ADD COLUMN watch_state TEXT;
         INSERT INTO automation_schema(version, applied_at) VALUES (3, datetime('now'));
       `);
-    })();
+    }
+    this.db.exec(`
+      CREATE TABLE automation_events (
+        id INTEGER PRIMARY KEY,
+        automation_id TEXT NOT NULL REFERENCES automations(id) ON DELETE RESTRICT,
+        revision INTEGER NOT NULL,
+        at TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('operator', 'scheduler', 'recovery')),
+        reason TEXT NOT NULL,
+        run_id TEXT REFERENCES automation_runs(id) ON DELETE RESTRICT
+      ) STRICT;
+      CREATE INDEX automation_events_history ON automation_events(automation_id, id DESC);
+      CREATE INDEX automations_scope_page ON automations(project_id, workspace_id, id) WHERE deleted_at IS NULL;
+      ALTER TABLE automation_runs ADD COLUMN reconciled_at TEXT;
+      CREATE INDEX automation_runs_blockers ON automation_runs(automation_id, COALESCE(completed_at, queued_at) DESC, id DESC)
+        WHERE status = 'unknown' AND reconciled_at IS NULL;
+      DROP INDEX IF EXISTS automation_runs_scope_history;
+      CREATE INDEX automation_runs_scope_history ON automation_runs(project_id, workspace_id, queued_at DESC, id DESC);
+      CREATE INDEX automation_runs_definition_history ON automation_runs(project_id, workspace_id, automation_id, queued_at DESC, id DESC);
+      INSERT INTO automation_schema(version, applied_at) VALUES (4, datetime('now'));
+    `);
   }
 }
 

@@ -97,6 +97,10 @@ export async function reviewPanel({ page, origin, shot, label, output }) {
   assert.equal(await card.count(), 0);
   assert.equal(await button("Scheduled").evaluate(el => el.matches(":focus-visible")), true);
   await button("All").press("Enter");
+  await heading("Old watch");
+  assert.equal(await active(), "All");
+  assert.equal(await page.locator(".automation-list-item").count(), 2);
+  await page.locator(".automation-list-item").filter({ hasText: "Release notes" }).click();
   await heading("Release notes");
   assert.deepEqual(await requests(), []);
   console.log(label, "PASS: watch status, semantics, run scoping, history, archived filter, empty recovery, keyboard focus");

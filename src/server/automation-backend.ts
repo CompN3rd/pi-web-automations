@@ -4,6 +4,9 @@ import {
   AUTOMATIONS_OPERATIONS,
   type AutomationDraft,
   type AutomationPatch,
+  type AutomationRun,
+  type AutomationRunSummary,
+  type AutomationHistory,
 } from "../browser/contracts.js";
 import { AutomationService, AutomationServiceError } from "./automation-service.js";
 import { parseWatch } from "../browser/watch.js";
@@ -33,20 +36,78 @@ function dispatch(service: AutomationService, context: ServerPluginPeerRequestCo
   const scope = scopeFromContext(context);
   switch (context.operation) {
     case AUTOMATIONS_OPERATIONS.snapshot: {
-      const input = recordWithKeys(context.input, ["contractVersion", "limit"]);
+      const input = recordWithKeys(context.input, ["contractVersion", "limit", "compact", "afterId"]);
       requireVersion(input);
       const limit = input["limit"] === undefined ? 200 : integer(input["limit"], "limit", 1, 200);
-      return {
-        definitions: service.list(scope),
-        runs: service.listRuns(scope, { limit }),
-        costStatistics: service.costStatistics(scope),
-        ...service.models(),
+      const compact = input["compact"] !== undefined && booleanValue(input["compact"], "compact");
+      const afterId = input["afterId"] === undefined ? undefined : identity(input["afterId"], "afterId");
+      if (!compact && afterId !== undefined) throw new AutomationInputError("invalid-input", "afterId requires compact snapshots");
+      const models = service.models();
+      const base = {
+        ...models, models: afterId === undefined ? models.models : [],
+        costStatistics: afterId === undefined ? service.costStatistics(scope) : [],
         generatedAt: new Date().toISOString(),
       };
+      // Leave room inside the host's 8 MiB envelope. Old v1 panels require full run inputs;
+      // only an explicit compact request opts into summaries and paginated definitions.
+      let remaining = 7 * 1024 * 1024 - Buffer.byteLength(JSON.stringify(base));
+      const page = compact ? service.list(scope, { limit: 101, ...(afterId !== undefined ? { afterId } : {}) }) : service.list(scope);
+      const definitions = [];
+      for (const definition of page) {
+        const bytes = Buffer.byteLength(JSON.stringify(definition)) + 1;
+        if (compact && definitions.length && (definitions.length >= 100 || remaining - bytes < 2 * 1024 * 1024)) break;
+        if (bytes > remaining) throw new AutomationInputError("response-too-large", "Definitions exceed snapshot budget; refresh the Automations panel or inspect by exact ID");
+        remaining -= bytes;
+        definitions.push(definition);
+      }
+      const last = definitions.at(-1);
+      const recent = afterId === undefined ? service.listRuns(scope, { limit: limit + 1 }) : [];
+      const runs = [];
+      for (const run of recent.slice(0, limit)) {
+        const row = compact ? summarizeRun(run) : run;
+        remaining -= Buffer.byteLength(JSON.stringify(row)) + 1;
+        if (remaining < 0) break;
+        runs.push(row);
+      }
+      return { ...base, definitions, runs, historyTruncated: recent.length > runs.length,
+        ...(last && definitions.length < page.length ? { nextAfterId: last.id } : {}) };
+    }
+    case AUTOMATIONS_OPERATIONS.history: {
+      const input = recordWithKeys(context.input, ["contractVersion", "automationId", "beforeRunId"]);
+      requireVersion(input);
+      const automationId = identity(input["automationId"], "automationId");
+      const cursor = input["beforeRunId"] === undefined ? undefined : identity(input["beforeRunId"], "beforeRunId");
+      return historyPage(service, scope, automationId, 50, cursor);
     }
     default:
       throw new AutomationInputError("unknown-operation", `Unknown Automations operation: ${context.operation}`);
   }
+}
+
+function identity(value: unknown, field: string) {
+  const id = stringValue(value, field);
+  if (!id.trim() || id.length > 512) throw new AutomationInputError("invalid-input", `Invalid ${field}`);
+  return id;
+}
+
+function excerpt(text: string): string {
+  return text.length <= 1024 ? text : `${text.slice(0, 1024)}… [truncated]`;
+}
+
+function summarizeRun(run: AutomationRun): AutomationRunSummary {
+  const summary: AutomationRunSummary & Partial<Pick<AutomationRun, "prompt" | "trigger">> = { ...run };
+  delete summary.prompt;
+  delete summary.trigger;
+  if (summary.error !== undefined) summary.error = excerpt(summary.error);
+  if (summary.attempt?.error !== undefined) summary.attempt = { ...summary.attempt, error: excerpt(summary.attempt.error) };
+  return summary;
+}
+
+export function historyPage(service: AutomationService, scope: AutomationScope, automationId: string, limit: number, beforeRunId?: string): AutomationHistory {
+  const page = service.listRuns(scope, { automationId, limit: limit + 1, ...(beforeRunId === undefined ? {} : { beforeRunId }) });
+  const runs = page.slice(0, limit).map(summarizeRun);
+  const last = runs.at(-1);
+  return { runs, ...(page.length > limit && last ? { nextBeforeRunId: last.id } : {}) };
 }
 
 function scopeFromContext(context: ServerPluginPeerRequestContext): AutomationScope {

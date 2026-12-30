@@ -109,7 +109,7 @@ describe("AutomationService", () => {
       expect(store.getRun("duplicate")).toBeUndefined();
       expect(store.getDefinition(ready.id)?.watchState?.triggeredAt).toBeDefined();
       service.update(ready.id, { ...target, enabled: true, expectedRevision: 1 });
-      service.update(ready.id, { ...target, enabled: false, expectedRevision: 1 });
+      service.update(ready.id, { ...target, enabled: false, expectedRevision: 2 });
       expect(store.getDefinition(ready.id)?.watchState?.triggeredAt).toBeUndefined();
     } finally { await service.stop(); }
   });
@@ -141,24 +141,24 @@ describe("AutomationService", () => {
     runner.prompt.resolve(usage);
     await flushMicrotasks();
     service.update(definition.id, { ...scope, expectedRevision: 1, enabled: true });
-    const archived = service.setArchived(definition.id, scope, 1, true);
-    expect(archived).toMatchObject({ enabled: false, revision: 2, testedRevision: 2 });
+    const archived = service.setArchived(definition.id, scope, 2, true);
+    expect(archived).toMatchObject({ enabled: false, revision: 3, testedRevision: 3 });
     expect(typeof archived.archivedAt).toBe("string");
     expect(archived.nextRunAt).toBeUndefined();
     expect(service.list(scope)).toEqual([archived]);
     expect(store.listDueDefinitions("2099-01-01T00:00:00.000Z")).toEqual([]);
-    expect(() => service.runNow(definition.id, scope, 2)).toThrow("Restore");
-    expect(() => service.update(definition.id, { ...scope, expectedRevision: 2, enabled: true })).toThrow("Restore");
-    expect(() => service.update(definition.id, { ...scope, expectedRevision: 2, prompt: "Changed" })).toThrow("Restore");
+    expect(() => service.runNow(definition.id, scope, 3)).toThrow("Restore");
+    expect(() => service.update(definition.id, { ...scope, expectedRevision: 3, enabled: true })).toThrow("Restore");
+    expect(() => service.update(definition.id, { ...scope, expectedRevision: 3, prompt: "Changed" })).toThrow("Restore");
     expect(() => service.setArchived(definition.id, scope, 1, false)).toThrow("changed by another client");
-    expect(() => service.setArchived(definition.id, { ...scope, workspaceId: "other" }, 2, false)).toThrow("not found");
-    const restored = service.setArchived(definition.id, scope, 2, false);
-    expect(restored).toMatchObject({ enabled: false, revision: 3, testedRevision: 3 });
+    expect(() => service.setArchived(definition.id, { ...scope, workspaceId: "other" }, 3, false)).toThrow("not found");
+    const restored = service.setArchived(definition.id, scope, 3, false);
+    expect(restored).toMatchObject({ enabled: false, revision: 4, testedRevision: 4 });
     expect(restored.archivedAt).toBeUndefined();
     expect(restored.nextRunAt).toBeUndefined();
     expect(() => service.update(definition.id, { ...scope, expectedRevision: 1, enabled: true })).toThrow("changed by another client");
     expect(service.listRuns(scope)[0]).toMatchObject({ sessionId: "session-1", status: "completed" });
-    expect(service.update(definition.id, { ...scope, expectedRevision: 3, enabled: true }).enabled).toBe(true);
+    expect(service.update(definition.id, { ...scope, expectedRevision: 4, enabled: true }).enabled).toBe(true);
   });
 
   it.each(["enabled", "active", "unknown"] as const)("rejects restore of a current automation with %s work/state without promising a pause", (state) => {
@@ -177,7 +177,7 @@ describe("AutomationService", () => {
     expect(before.enabled).toBe(state !== "unknown");
     if (state === "unknown") expect(before.nextRunAt).toBeUndefined();
     else expect(before.nextRunAt).toBeDefined();
-    expect(() => service.setArchived(definition.id, scope, definition.revision, false)).toThrow("not archived");
+    expect(() => service.setArchived(definition.id, scope, enabled.revision, false)).toThrow("not archived");
     expect(service.inspect(definition.id, scope)).toEqual(before);
   });
 
@@ -212,7 +212,7 @@ describe("AutomationService", () => {
     const restored = service.setArchived(untested.id, scope, 2, false);
     expect(restored.testedRevision).toBeUndefined();
     expect(service.update(untested.id, { ...scope, expectedRevision: 3, enabled: true }).enabled).toBe(true);
-    service.delete(untested.id, scope, 3);
+    service.delete(untested.id, scope, 4);
     expect(() => service.inspect(untested.id, scope)).toThrow("not found");
   });
 
@@ -224,8 +224,8 @@ describe("AutomationService", () => {
 
     expect(service.update(automation.id, { ...scope, expectedRevision: 1, enabled: true }).enabled).toBe(true);
     expect(runner.createInputs).toEqual([]);
-    service.update(automation.id, { ...scope, expectedRevision: 1, enabled: false });
-    service.runNow(automation.id, scope, automation.revision);
+    service.update(automation.id, { ...scope, expectedRevision: 2, enabled: false });
+    service.runNow(automation.id, scope, 3);
     await flushMicrotasks();
     runner.prompt.resolve(usage);
     await flushMicrotasks();
@@ -233,8 +233,8 @@ describe("AutomationService", () => {
     const tested = service.list(scope)[0];
     expect(runner.releaseCalls).toBe(1);
     expect(runner.createInputs).toEqual([{ projectId: scope.projectId, workspaceId: scope.workspaceId, model: automation.model, thinking: automation.thinking }]);
-    expect(tested).toMatchObject({ revision: 1, testedRevision: 1, enabled: false });
-    expect(service.update(automation.id, { ...scope, expectedRevision: 1, enabled: true })).toMatchObject({ enabled: true });
+    expect(tested).toMatchObject({ revision: 3, testedRevision: 3, enabled: false });
+    expect(service.update(automation.id, { ...scope, expectedRevision: 3, enabled: true })).toMatchObject({ enabled: true, revision: 4, testedRevision: 4 });
   });
 
   it("accepts max thinking and rejects levels unsupported by a fixed model", () => {
@@ -242,6 +242,52 @@ describe("AutomationService", () => {
     expect(service.models().thinkingLevels).toContain("max");
     expect(service.create(scope, draft({ thinking: { mode: "fixed", level: "max" } }))).toMatchObject({ thinking: { mode: "fixed", level: "max" } });
     expect(() => service.create(scope, draft({ name: "Unsupported", thinking: { mode: "fixed", level: "high" } }))).toThrow("unavailable for test/model");
+  });
+
+  it("only returns routing pairs matching the precise stored path hint", () => {
+    const { service } = fixture();
+    service.create(scope, draft());
+    service.create(scope, draft({ name: "Another" }));
+    service.create({ ...scope, workspaceId: "workspace-2", workspacePath: "/repo/other" }, draft());
+    expect(service.definitionScopes()).toHaveLength(2);
+    expect(service.definitionScopes(scope.workspacePath)).toEqual([{ projectId: scope.projectId, workspaceId: scope.workspaceId }]);
+    expect(service.definitionScopes("/repo/")).toEqual([]);
+    expect(service.definitionScopes("")).toEqual([]);
+  });
+
+  it("records actual operator transitions newest first, rejecting stale toggles without rescheduling", () => {
+    vi.useFakeTimers();
+    const { service } = fixture();
+    const { id } = service.create(scope, draft({ trigger: { type: "interval", intervalMs: 60_000 } }));
+    const enabled = service.update(id, { ...scope, expectedRevision: 1, enabled: true });
+    vi.advanceTimersByTime(1_000);
+    expect(service.update(id, { ...scope, expectedRevision: 2, enabled: true })).toEqual(enabled);
+    expect(() => service.update(id, { ...scope, expectedRevision: 1, enabled: false })).toThrow("changed");
+    service.update(id, { ...scope, expectedRevision: 2, enabled: false });
+    expect(() => service.update(id, { ...scope, expectedRevision: 2, enabled: true })).toThrow("changed");
+    service.update(id, { ...scope, expectedRevision: 3, enabled: false });
+    service.update(id, { ...scope, expectedRevision: 3, prompt: "edited", enabled: true });
+    service.update(id, { ...scope, expectedRevision: 4, name: "renamed" });
+    service.setArchived(id, scope, 5, true);
+    service.setArchived(id, scope, 6, false);
+    const history = service.inspect(id, scope).diagnostics?.history;
+    expect(history?.map((event) => event.reason)).toEqual(["restored", "archived", "edited_paused", "edited_enabled", "paused", "enabled", "draft"]);
+    expect(history?.every((event) => event.source === "operator" && event.runId === undefined)).toBe(true);
+    for (let revision = 7; revision <= 13; revision++) service.update(id, { ...scope, expectedRevision: revision, enabled: revision % 2 === 1 });
+    const listed = service.list(scope)[0];
+    expect(listed).toEqual(service.inspect(id, scope));
+    expect(listed?.diagnostics?.history.map((event) => event.revision)).toEqual([14, 13, 12, 11, 10, 9, 8, 7, 6, 5]);
+  });
+
+  it("does not mark a toggled revision tested from an earlier manual attempt", async () => {
+    const { service, runner } = fixture();
+    const { id } = service.create(scope, draft());
+    service.runNow(id, scope, 1);
+    await flushMicrotasks();
+    service.update(id, { ...scope, expectedRevision: 1, enabled: true });
+    runner.prompt.resolve(usage);
+    await flushMicrotasks();
+    expect(service.inspect(id, scope).testedRevision).toBeUndefined();
   });
 
   it("guards stale delete and run-now revisions", () => {
@@ -300,8 +346,33 @@ describe("AutomationService", () => {
 
     expect(runner.forceStopCalls).toBe(0);
     expect(service.listRuns(scope)[0]).toMatchObject({ status: "unknown", cancellationKind: "user" });
+    expect(service.inspect(automation.id, scope).diagnostics).toMatchObject({ activeRunId: queued.id, blocker: { runId: queued.id } });
+    expect(() => service.reconcile(automation.id, scope, automation.revision, queued.id)).toThrow("active work");
     expect(() => service.runNow(automation.id, scope, automation.revision)).toThrow("blocked by unconfirmed work");
     await expect(service.stop()).resolves.toBeUndefined();
+  });
+
+  it("settles cancellation during session creation without submitting a prompt", async () => {
+    vi.useFakeTimers();
+    const runner = new FakeRunner();
+    const acquisition = new Deferred<CreatedAutomationSession>();
+    runner.create = async (_input, onCreated) => {
+      const created = await acquisition.promise;
+      onCreated(created);
+      return created;
+    };
+    const abort = vi.spyOn(runner, "abort").mockResolvedValue(undefined);
+    const submit = vi.spyOn(runner, "run");
+    const { service, store } = fixture(runner);
+    const { id } = service.create(scope, draft());
+    const run = service.runNow(id, scope, 1);
+    expect(service.cancel(run.id, scope).status).toBe("cancelling");
+    acquisition.resolve(runner.created);
+    await flushMicrotasks();
+    expect(abort).toHaveBeenCalledTimes(1);
+    expect(submit).not.toHaveBeenCalled();
+    expect(store.getRun(run.id)).toMatchObject({ status: "cancelled", sessionId: runner.created.sessionId, attempt: { status: "cancelled" } });
+    expect(service.inspect(id, scope).diagnostics?.activeRunId).toBeUndefined();
   });
 
   it("starts the execution timeout only after lease acquisition", async () => {
@@ -414,6 +485,55 @@ describe("AutomationService", () => {
     expect(store.hasUnknownRun(automation.id)).toBe(true);
     expect(() => service.runNow(automation.id, scope, edited.revision)).toThrow("blocked by unconfirmed work");
     expect(service.list(scope)[0]).toMatchObject({ enabled: false });
+  });
+
+  it("reconciles only the scoped current blocker and stays paused without changing the outcome", async () => {
+    vi.useFakeTimers();
+    const { service, runner, store } = fixture();
+    const { id } = service.create(scope, draft({ trigger: { type: "interval", intervalMs: 60_000 } }), true);
+    const run = service.runNow(id, scope, 1);
+    await flushMicrotasks();
+    expect(service.list(scope)[0]?.diagnostics?.activeRunId).toBe(run.id);
+    vi.advanceTimersByTime(1_000);
+    const at = new Date().toISOString();
+    runner.prompt.reject(new AutomationExecutionUnknownError("lost connection"));
+    await flushMicrotasks();
+    const unknown = store.getRun(run.id);
+    expect(unknown).toMatchObject({ status: "unknown", error: "lost connection", attempt: { status: "unknown" } });
+    const paused = service.inspect(id, scope);
+    expect(paused).toMatchObject({ enabled: false, updatedAt: at });
+    expect(paused.nextRunAt).toBeUndefined();
+    expect(paused.diagnostics).toEqual({
+      blocker: { at, runId: run.id, sessionId: "session-1", reason: "execution_unconfirmed" },
+      history: [
+        { at, revision: 1, source: "scheduler", reason: "execution_unconfirmed", runId: run.id },
+        { at: paused.createdAt, revision: 1, source: "operator", reason: "activated" },
+      ],
+    });
+    expect(() => { service.delete(id, scope, 1); }).toThrow("unconfirmed");
+    expect(() => service.reconcile(id, { ...scope, projectId: "other" }, 1, run.id)).toThrow("not found");
+    expect(() => service.reconcile(id, { ...scope, workspaceId: "other" }, 1, run.id)).toThrow("not found");
+    expect(() => service.reconcile(id, scope, 2, run.id)).toThrow("changed");
+    expect(() => service.reconcile(id, scope, 1, "wrong")).toThrow("current unconfirmed blocker");
+    expect(service.inspect(id, scope)).toEqual(paused);
+    const other = service.create(scope, draft({ name: "Other" }));
+    expect(() => service.reconcile(other.id, scope, 1, run.id)).toThrow("current unconfirmed blocker");
+    service.update(id, { ...scope, expectedRevision: 1, prompt: "Changed" });
+    vi.advanceTimersByTime(1_000);
+    expect(() => service.reconcile(id, scope, 2, run.id)).toThrow("Blocking session changed");
+    expect(() => service.reconcile(id, scope, 2, run.id, "other-session")).toThrow("Blocking session changed");
+    const saved = service.reconcile(id, scope, 2, run.id, "session-1");
+    expect(saved).toMatchObject({ enabled: false, revision: 3, updatedAt: new Date().toISOString() });
+    expect(saved.nextRunAt).toBeUndefined();
+    expect(saved.testedRevision).toBeUndefined();
+    expect(saved.diagnostics?.blocker).toBeUndefined();
+    expect(saved.diagnostics?.history[0]).toEqual({ at: saved.updatedAt, source: "operator", reason: "reconciled", runId: run.id, revision: 3 });
+    expect(store.getRun(run.id)).toEqual(unknown);
+    expect(service.listRuns(scope)).toEqual([unknown]);
+    expect(runner.createInputs).toHaveLength(1);
+    expect(() => service.reconcile(id, scope, 3, run.id)).toThrow("current unconfirmed blocker");
+    expect(() => service.runNow(id, scope, 2)).toThrow("changed");
+    expect(service.update(id, { ...scope, expectedRevision: 3, enabled: true }).enabled).toBe(true);
   });
 
   it("recovers ambiguous attempts when the scheduler starts", async () => {

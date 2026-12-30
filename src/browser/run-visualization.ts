@@ -1,5 +1,5 @@
 import type { LocalizationReader } from "@jmfederico/pi-web/plugin-api";
-import type { AutomationRun } from "./contracts.js";
+import type { AutomationRunSummary as AutomationRun } from "./contracts.js";
 
 export function automationColor(id: string): string {
   let hash = 0;

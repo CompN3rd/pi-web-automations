@@ -95,6 +95,9 @@ try {
     await page.getByText(/Check failed · Watch check timed out/).waitFor();
     await shot("feed");
     await button("Scheduled");
+    // Compact snapshots restore the store's alphabetical order, not fixture insertion order.
+    await heading("Build summary");
+    await page.locator(".automation-list-item").filter({ hasText: "Morning digest" }).click();
     await heading("Morning digest");
     assert.equal(await page.locator(".automation-list-item").count(), 2);
     await button("All");

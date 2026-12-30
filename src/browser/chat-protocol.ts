@@ -12,9 +12,10 @@ export function validateAutomationAction(value: unknown): Record<string, unknown
     : action === "create" ? ["draft"]
     : action === "update" ? ["automationId", "expectedRevision", "patch"]
     : ["run", "enable", "pause", "archive", "restore", "delete"].includes(action) ? ["automationId", "expectedRevision"]
+    : action === "reconcile" ? ["automationId", "expectedRevision", "runId", "confirmStopped"]
     : action === "cancel" ? ["automationId", "runId"] : undefined;
-  if (!required) throw new Error("Use list, inspect, create, update, run, enable, pause, archive, restore, delete, or cancel");
-  const allowed = ["action", ...required, ...(["create", "update"].includes(action) ? ["activate"] : []), ...(action === "create" ? ["notifyOrigin"] : []), ...(action === "archive" ? ["archiveSessions", "archiveSessionAfter"] : []), ...(["list", "create"].includes(action) ? ["projectId", "workspaceId"] : [])];
+  if (!required) throw new Error("Use list, inspect, create, update, run, enable, pause, archive, restore, delete, cancel, or reconcile");
+  const allowed = ["action", ...required, ...(action === "list" ? ["scope", "afterId"] : []), ...(action === "inspect" ? ["beforeRunId"] : []), ...(["create", "update"].includes(action) ? ["activate"] : []), ...(action === "create" ? ["notifyOrigin"] : []), ...(action === "archive" ? ["archiveSessions", "archiveSessionAfter"] : []), ...(["list", "create"].includes(action) ? ["projectId", "workspaceId"] : [])];
   const unexpected = Object.keys(input).find((key) => !allowed.includes(key));
   if (unexpected !== undefined) throw new Error(`Unexpected automation ${action} field: ${unexpected}`);
   for (const key of ["activate", "notifyOrigin"]) {
@@ -27,7 +28,13 @@ export function validateAutomationAction(value: unknown): Record<string, unknown
   for (const field of required) {
     if (input[field] === undefined) throw new Error(`Automation ${action} requires ${field}`);
   }
-  for (const field of ["automationId", "runId", "projectId", "workspaceId"]) {
+  if (input["afterId"] !== undefined && (input["projectId"] === undefined || input["workspaceId"] === undefined)) throw new Error("List afterId requires BOTH exact projectId/workspaceId");
+  if (input["scope"] !== undefined) {
+    if (input["scope"] !== "all" && input["scope"] !== "current" && input["scope"] !== "saved") throw new Error("List scope must be all, saved, or current");
+    if (input["projectId"] !== undefined || input["workspaceId"] !== undefined) throw new Error("Use list scope or BOTH exact projectId/workspaceId, not both");
+  }
+  if (action === "reconcile" && input["confirmStopped"] !== true) throw new Error("Reconcile requires confirmStopped: true after operator verification");
+  for (const field of ["automationId", "runId", "beforeRunId", "afterId", "projectId", "workspaceId"]) {
     if (input[field] !== undefined) {
       try { chatString(input[field]); }
       catch { throw new Error(`Automation ${action} requires an exact ${field} identity from list/inspect`); }

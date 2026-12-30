@@ -20,7 +20,7 @@ import {
   validateAutomationTrigger,
 } from "./automation-schedule.js";
 import { AutomationSessionRunner, AutomationExecutionUnknownError, AutomationPromptError, type CreatedAutomationSession } from "./automation-session-runner.js";
-import { AutomationStore, AutomationStoreConflictError, isTerminalRunStatus } from "./automation-store.js";
+import { AutomationStore, AutomationStoreConflictError, isTerminalRunStatus, type AutomationDefinitionListOptions, type AutomationRunListOptions } from "./automation-store.js";
 
 const KNOWN_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
@@ -38,6 +38,7 @@ export interface AutomationModels {
 
 interface ActiveAutomationRun {
   runId: string;
+  automationId: string;
   session?: CreatedAutomationSession;
   cancellationKind?: "user" | "timeout";
   timeout?: ReturnType<typeof setTimeout>;
@@ -114,8 +115,9 @@ export class AutomationService {
     this.store.close();
   }
 
-  definitionScopes(): { projectId: string; workspaceId: string }[] {
-    return this.store.definitionScopes();
+  /** The stored path is only a routing hint; callers must authorize each returned scope. */
+  definitionScopes(path?: string): { projectId: string; workspaceId: string }[] {
+    return this.store.definitionScopes(path);
   }
 
   /** Routing metadata only; callers must authorize this scope before accessing the definition. */
@@ -124,17 +126,36 @@ export class AutomationService {
     return definition === undefined ? undefined : { projectId: definition.projectId, workspaceId: definition.workspaceId };
   }
 
+  private activeFor(id: string): ActiveAutomationRun | undefined {
+    return Array.from(this.active.values()).find((context) => context.automationId === id);
+  }
+
+  private withDiagnostics(definition: AutomationDefinition): AutomationDefinition {
+    const diagnostics = this.store.diagnostics(definition.id);
+    const context = this.activeFor(definition.id);
+    if (context) diagnostics.activeRunId = context.runId;
+    return { ...definition, diagnostics };
+  }
+
   inspect(id: string, scope: AutomationScope): AutomationDefinition {
-    return this.requireDefinition(id, scope);
+    return this.withDiagnostics(this.requireDefinition(id, scope));
   }
 
-  list(scope: AutomationScope): AutomationDefinition[] {
-    return this.store.listDefinitions(scope.projectId, scope.workspaceId);
+  list(scope: AutomationScope, options?: AutomationDefinitionListOptions): AutomationDefinition[] {
+    try {
+      return this.store.listDefinitions(scope.projectId, scope.workspaceId, options).map((definition) => this.withDiagnostics(definition));
+    } catch (error) {
+      throw conflictFrom(error);
+    }
   }
 
-  listRuns(scope: AutomationScope, options?: { automationId?: string; limit?: number }): AutomationRun[] {
+  listRuns(scope: AutomationScope, options?: AutomationRunListOptions): AutomationRun[] {
     if (options?.automationId !== undefined) this.requireDefinition(options.automationId, scope);
-    return this.store.listRuns(scope.projectId, scope.workspaceId, options);
+    try {
+      return this.store.listRuns(scope.projectId, scope.workspaceId, options);
+    } catch (error) {
+      throw conflictFrom(error);
+    }
   }
 
   costStatistics(scope: AutomationScope) {
@@ -213,10 +234,10 @@ export class AutomationService {
     const now = this.now();
     let trigger = request.trigger === undefined ? current.trigger : validateAutomationTrigger(request.trigger, now);
     const enabled = request.enabled ?? (definitionChanged ? false : current.enabled);
-    if (!definitionChanged && enabled && current.enabled && trigger.type === "watch") return current;
-    if (enabled) trigger = validateAutomationTrigger(trigger, now);
     if (enabled && this.store.hasUnknownRun(id)) throw new AutomationServiceError("Automation blocked by unconfirmed work; inspect Sessions before creating a replacement", 409);
-    const revision = definitionChanged ? current.revision + 1 : current.revision;
+    if (!definitionChanged && enabled === current.enabled) return current;
+    if (enabled) trigger = validateAutomationTrigger(trigger, now);
+    const revision = current.revision + 1;
     let model = current.model;
     let thinking = current.thinking;
     if (request.model !== undefined || request.thinking !== undefined) {
@@ -245,11 +266,12 @@ export class AutomationService {
     delete updated.nextRunAt;
     const nextRunAt = enabled ? initialAutomationNextRunAt(trigger, now) : undefined;
     if (nextRunAt !== undefined) updated.nextRunAt = nextRunAt;
-    if (definitionChanged) delete updated.testedRevision;
+    if (!definitionChanged && current.testedRevision === current.revision) updated.testedRevision = revision;
+    else delete updated.testedRevision;
     if (request.trigger !== undefined) delete updated.watchState;
     if (enabled && updated.watchState) delete updated.watchState.triggeredAt;
     try {
-      const saved = this.store.replaceDefinition(updated, request.expectedRevision);
+      const saved = this.store.replaceDefinition(updated, request.expectedRevision, definitionChanged ? "edit" : "toggle");
       this.probes.get(id)?.abort();
       return saved;
     } catch (error) {
@@ -261,11 +283,24 @@ export class AutomationService {
     const definition = this.requireDefinition(id, scope);
     if (definition.revision !== expectedRevision) throw new AutomationServiceError("Automation was changed by another client", 409);
     if (!archived && definition.archivedAt === undefined) throw new AutomationServiceError("Automation is not archived; restore requires an archived definition", 409);
-    if ((definition.archivedAt !== undefined) === archived) return definition;
+    if ((definition.archivedAt !== undefined) === archived) return this.withDiagnostics(definition);
     try {
       const saved = this.store.setDefinitionArchived(id, scope.projectId, scope.workspaceId, expectedRevision, archived, this.nowIso());
       this.probes.get(id)?.abort();
-      return saved;
+      return this.withDiagnostics(saved);
+    } catch (error) {
+      throw conflictFrom(error);
+    }
+  }
+
+  /** Only after the operator has independently verified the blocked work stopped. */
+  reconcile(id: string, scope: AutomationScope, expectedRevision: number, runId: string, verifiedSessionId?: string): AutomationDefinition {
+    this.requireDefinition(id, scope);
+    if (this.stopping || this.probes.has(id) || this.activeFor(id)) {
+      throw new AutomationServiceError("Cannot reconcile while stopping or with active work or a watch probe", 409);
+    }
+    try {
+      return this.withDiagnostics(this.store.reconcile(id, scope.projectId, scope.workspaceId, expectedRevision, runId, this.nowIso(), verifiedSessionId));
     } catch (error) {
       throw conflictFrom(error);
     }
@@ -282,10 +317,10 @@ export class AutomationService {
     const definition = this.requireDefinition(id, scope);
     if (definition.revision !== expectedRevision) throw new AutomationServiceError("Automation was changed by another client", 409);
     try {
-      this.probes.get(id)?.abort();
-      if (!this.store.archiveDefinition(id, scope.projectId, scope.workspaceId, this.nowIso())) {
+      if (!this.store.archiveDefinition(id, scope.projectId, scope.workspaceId, this.nowIso(), expectedRevision)) {
         throw new AutomationServiceError("Automation not found", 404);
       }
+      this.probes.get(id)?.abort();
     } catch (error) {
       throw conflictFrom(error);
     }
@@ -386,7 +421,7 @@ export class AutomationService {
       if (now >= expiry) { fire = false; state.error = "Expired"; }
       const delay = trigger.intervalMs * 2 ** Math.min(state.failures, 5);
       const next = now >= expiry || (fire && trigger.recurring !== true) ? undefined : new Date(Math.min(expiry, now + delay)).toISOString();
-      this.store.settleWatch(definition, state, fire, next, randomUUID());
+      this.store.settleWatch(definition, state, fire, next, randomUUID(), new Date(now).toISOString());
       if (fire) this.drainQueue();
     } finally { this.probes.delete(id); }
   }
@@ -396,7 +431,7 @@ export class AutomationService {
     for (const run of this.store.listQueuedRuns(MAX_CONCURRENT_RUNS * 2)) {
       if (this.active.size >= MAX_CONCURRENT_RUNS) return;
       if (this.active.has(run.id)) continue;
-      const context: ActiveAutomationRun = { runId: run.id, abortStarted: false };
+      const context: ActiveAutomationRun = { runId: run.id, automationId: run.automationId, abortStarted: false };
       let launchFailed = false;
       this.active.set(run.id, context);
       context.promise = this.execute(context)
@@ -417,7 +452,8 @@ export class AutomationService {
   }
 
   private async execute(context: ActiveAutomationRun): Promise<void> {
-    const claimed = this.store.markRunStarting(context.runId, randomUUID(), this.nowIso());
+    const attemptId = randomUUID();
+    const claimed = this.store.markRunStarting(context.runId, attemptId, this.nowIso());
     if (claimed === undefined) return;
     let run = claimed;
     try {
@@ -433,7 +469,11 @@ export class AutomationService {
         if (!this.runner.notifyOrigin) throw new Error("Origin delivery unavailable");
         // Never record a user's pre-existing session as an archiveable automation session.
         const runId = run.id;
-        await this.runner.notifyOrigin(run, run.trigger.originSessionId, run.prompt, () => !this.stopping && !this.storeClosed && this.store.getRun(runId)?.status === "starting");
+        await this.runner.notifyOrigin(run, run.trigger.originSessionId, run.prompt, () => {
+          if (this.stopping || this.storeClosed || this.active.get(runId) !== context) return false;
+          const pending = this.store.getRun(runId);
+          return pending?.status === "starting" && pending.attempt?.id === attemptId && pending.attempt.status === "starting";
+        });
         if (!this.isStoreClosed()) this.store.finishRun(runId, { status: "completed", completedAt: this.nowIso(), reason: "notice_submitted" });
         return;
       }
@@ -460,17 +500,18 @@ export class AutomationService {
         return;
       }
       const startedAt = this.now();
-      run = this.store.markRunRunning(run.id, {
+      const transitioned = this.store.markRunRunning(run.id, {
         sessionId: session.sessionId,
         ...(session.actualModel === undefined ? {} : { actualModel: session.actualModel }),
         ...(session.actualThinkingLevel === undefined ? {} : { actualThinkingLevel: session.actualThinkingLevel }),
         startedAt: startedAt.toISOString(),
         deadlineAt: new Date(startedAt.getTime() + run.timeoutMs).toISOString(),
       });
-      context.timeout = setTimeout(() => {
-        this.observe(this.timeoutRun(context), { runId: context.runId }, "automation timeout handling failed");
-      }, run.timeoutMs);
-      context.timeout.unref();
+      // Recovery on another connection can revoke this attempt during session creation.
+      if (!transitioned || this.stopping || this.storeClosed || this.active.get(context.runId) !== context) return;
+      const pending = this.store.getRun(run.id);
+      if (pending?.attempt?.id !== attemptId) return;
+      run = pending;
       if (run.status === "cancelling") {
         context.cancellationKind = run.cancellationKind ?? "user";
         await this.beginAbort(context);
@@ -483,6 +524,11 @@ export class AutomationService {
         return;
       }
 
+      if (transitioned.status !== "running" || run.status !== "running" || pending.attempt.status !== "running" || run.sessionId !== session.sessionId) return;
+      context.timeout = setTimeout(() => {
+        this.observe(this.timeoutRun(context), { runId: context.runId }, "automation timeout handling failed");
+      }, run.timeoutMs);
+      context.timeout.unref();
       const usage = await this.runner.run(session, run.prompt, () => this.nowIso());
       if (this.isStoreClosed()) return;
       const latest = this.store.getRun(run.id) ?? run;
@@ -526,7 +572,7 @@ export class AutomationService {
 
   private acceptCreatedSession(context: ActiveAutomationRun, session: CreatedAutomationSession): void {
     context.session = session;
-    if (!this.storeClosed) this.store.recordSession(context.runId, session.sessionId);
+    if (!this.storeClosed) this.store.recordSession(context.runId, session.sessionId, this.nowIso());
     if (this.stopping || this.active.get(context.runId) !== context) {
       this.observe(this.runner.release(session), { runId: context.runId }, "automation late connection cleanup failed");
       return;
@@ -630,7 +676,7 @@ function optionalText(value: string | undefined, maxLength: number): string | un
 
 function conflictFrom(error: unknown): AutomationServiceError {
   if (error instanceof AutomationServiceError) return error;
-  if (error instanceof AutomationStoreConflictError) return new AutomationServiceError(error.message, 409);
+  if (error instanceof AutomationStoreConflictError) return new AutomationServiceError(error.message, error.kind === "cursor" ? 404 : 409);
   throw error instanceof Error ? error : new Error(String(error));
 }
 

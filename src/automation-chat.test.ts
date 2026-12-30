@@ -148,7 +148,7 @@ async function fixture(machineId: string, execution = false) {
     Reflect.apply(accept, undefined, [() => backend]);
   });
   const close = () => { session.abort(); };
-  return { sendUserMessage, archivedSessions, sessionGet, lifecycleGet, archiveSession, restoreSession, deleteSession, projectsList, workspacesList, request, query, connect, saved, lifetime, close, bus, hooks, resolve, validate, createSession, finishTask, targetIds,
+  return { sendUserMessage, authority, archivedSessions, sessionGet, lifecycleGet, archiveSession, restoreSession, deleteSession, projectsList, workspacesList, request, query, connect, saved, lifetime, close, bus, hooks, resolve, validate, createSession, finishTask, targetIds,
     setCwd: (value: string) => { cwd = value; },
     unavailable: () => { available = false; },
     fixtureStore: () => { const store = new AutomationStore(join(root, "automations.sqlite")); cleanups.push(() => { store.close(); }); return store; } };
@@ -280,8 +280,7 @@ describe("host companion backend management boundary", () => {
     if (stage === "projects") f.projectsList.mockImplementation(() => new Promise(() => undefined));
     if (stage === "catalog workspaces") f.workspacesList.mockImplementation(() => new Promise(() => undefined));
     if (stage === "authority") f.resolve.mockImplementation(() => new Promise(() => undefined));
-    const expected = stage === "projects" ? "catalog.projects.list" : stage === "catalog workspaces" ? "catalog.workspaces.list (project p-a-other)" : "workspaces.resolve (project p-z-current, workspace z-current)";
-    const pending = expect(f.query({ action: "list" })).rejects.toThrow(`Automation list: ${expected} exceeded the 8000ms management read budget`);
+    const pending = expect(f.query({ action: "list" })).resolves.toMatchObject({ details: { complete: false, stopReason: "timeout", timedOutReads: stage === "projects" ? 1 : 4 } });
     await settle();
     expect(await f.request("z-current", "snapshot", { contractVersion: 1 })).toMatchObject({ value: { definitions: [{ name: "local-z-current" }] } });
     await vi.advanceTimersByTimeAsync(8000);
@@ -290,10 +289,10 @@ describe("host companion backend management boundary", () => {
     expect(f.createSession).not.toHaveBeenCalled();
   });
 
-  it("reports catalog rejection with its exact operation, without falling back to UI storage", async () => {
+  it("reports partial catalog rejection without falling back to UI storage", async () => {
     const f = await fixture("local");
     f.workspacesList.mockRejectedValue(new Error("Provider unavailable"));
-    await expect(f.query({ action: "list" })).rejects.toThrow("catalog.workspaces.list (project p-a-other) failed: Provider unavailable");
+    await expect(f.query({ action: "list" })).resolves.toMatchObject({ details: { complete: false, unavailableProjects: 4, stopReason: "unavailable" } });
     expect(await f.request("z-current", "snapshot", { contractVersion: 1 })).toMatchObject({ value: { definitions: [{ name: "local-z-current" }] } });
   });
 
@@ -306,8 +305,8 @@ describe("host companion backend management boundary", () => {
     f.workspacesList.mockImplementation(async (id) => { await new Promise((done) => setTimeout(done, 1000)); return list(id); });
     f.resolve.mockImplementation(async (scope) => { await new Promise((done) => setTimeout(done, 750)); return resolve(scope); });
     const pending = f.query({ action: "list" });
-    // One 4s discovery + four 750ms authority checks = 7s, not the old 11s.
-    await vi.advanceTimersByTimeAsync(7000);
+    // Four concurrent project reads, then four concurrent authority checks.
+    await vi.advanceTimersByTimeAsync(1750);
     expect((await pending)["details"]).toMatchObject({ currentWorkspace: { id: "z-current" }, unavailableWorkspaces: 1 });
     expect(f.workspacesList).toHaveBeenCalledTimes(4);
   });
@@ -374,22 +373,26 @@ describe("host companion backend management boundary", () => {
     }
     expect((await f.query({ action: "enable", ...target }))["details"]).toMatchObject({ definition: { enabled: true } });
     expect(f.createSession).not.toHaveBeenCalled();
-    await f.query({ action: "update", ...target, patch: { trigger: { type: "interval", intervalMs: 60000 } } });
+    await expect(f.query({ action: "pause", ...target })).rejects.toThrow("changed by another client");
     target.expectedRevision = 2;
+    await f.query({ action: "update", ...target, patch: { trigger: { type: "interval", intervalMs: 60000 } } });
+    target.expectedRevision = 3;
     const queued = chatRecord((await f.query({ action: "run", ...target }))["details"]);
-    expect(queued).toMatchObject({ machine: { id: "local", name: hostname() }, workspace: { id: "a-other" }, automationId, run: { automationId, status: "queued", automationRevision: 2 } });
+    expect(queued).toMatchObject({ machine: { id: "local", name: hostname() }, workspace: { id: "a-other" }, automationId, run: { automationId, status: "queued", automationRevision: 3 } });
     expect(String(queued["message"])).toContain("not completed");
     await settle();
     expect(f.createSession).toHaveBeenCalledOnce();
     expect((await f.query({ action: "inspect", automationId }))["details"]).toMatchObject({ runs: [{ status: "running", sessionId: `task-${machineId}` }] });
     await expect(f.query({ action: "delete", ...target })).rejects.toThrow();
     f.finishTask(); await settle();
-    expect((await f.query({ action: "inspect", automationId }))["details"]).toMatchObject({ definition: { testedRevision: 2 }, runs: [{ status: "completed", sessionId: `task-${machineId}` }] });
+    expect((await f.query({ action: "inspect", automationId }))["details"]).toMatchObject({ definition: { testedRevision: 3 }, runs: [{ status: "completed", sessionId: `task-${machineId}` }] });
     const enabled = chatRecord((await f.query({ action: "enable", ...target }))["details"]);
-    expect(enabled).toMatchObject({ machine: { id: "local", name: hostname() }, workspace: { id: "a-other" }, definition: { enabled: true, revision: 2, testedRevision: 2 } });
+    expect(enabled).toMatchObject({ machine: { id: "local", name: hostname() }, workspace: { id: "a-other" }, definition: { enabled: true, revision: 4, testedRevision: 4 } });
+    target.expectedRevision = 4;
     expect(typeof chatRecord(enabled["definition"])["nextRunAt"]).toBe("string");
     const paused = chatRecord((await f.query({ action: "pause", ...target }))["details"]);
-    expect(paused).toMatchObject({ definition: { enabled: false, testedRevision: 2 } });
+    expect(paused).toMatchObject({ definition: { enabled: false, revision: 5, testedRevision: 5 } });
+    target.expectedRevision = 5;
     expect(String(paused["message"])).toContain("does not cancel");
     const deleted = chatRecord((await f.query({ action: "delete", ...target }))["details"]);
     expect(deleted).toMatchObject({ deleted: true, automationId, workspace: { id: "a-other" } });
@@ -530,7 +533,7 @@ describe("host companion backend management boundary", () => {
     const before = store.getDefinition(automationId);
     expect(before?.enabled).toBe(true);
     expect(before?.nextRunAt).toBeDefined();
-    await expect(f.query({ action: "restore", automationId, expectedRevision: 3 })).rejects.toThrow("not archived");
+    await expect(f.query({ action: "restore", automationId, expectedRevision: 4 })).rejects.toThrow("not archived");
     expect(store.getDefinition(automationId)).toEqual(before);
     expect(f.createSession).not.toHaveBeenCalled();
   });
@@ -620,7 +623,7 @@ describe("host companion backend management boundary", () => {
     expect(chatRecord(updated["definition"])).not.toHaveProperty("description");
     await expect(f.query(edit)).rejects.toThrow("changed by another client");
     await f.request("a-other", "manage", { action: "enable", automationId: targetId, expectedRevision: 2 });
-    expect(store.getDefinition(targetId)).toMatchObject({ revision: 2, enabled: true });
+    expect(store.getDefinition(targetId)).toMatchObject({ revision: 3, enabled: true });
     expect(store.listRuns("p-a-other", "a-other")).toEqual([]);
   });
 
@@ -664,6 +667,113 @@ describe("host companion backend management boundary", () => {
     await expect(pending).rejects.toThrow("inspect/list before retrying");
     release?.(); await settle();
     expect(store.getDefinition(String(f.saved[0]?.["id"]))).toMatchObject({ revision: 1, prompt: "Saved prompt remote-1-a-other" });
+  });
+
+  it("aborts sibling catalog lookups when implicit creation loses coverage", async () => {
+    const f = await fixture("local");
+    const aborted = vi.fn();
+    f.workspacesList.mockImplementationOnce(() => Promise.reject(new Error("Offline")));
+    f.workspacesList.mockImplementation((...args: [string, { signal?: AbortSignal }?]) => new Promise((_resolve, reject) => {
+      args[1]?.signal?.addEventListener("abort", () => { aborted(); reject(new Error("cancelled")); });
+    }));
+    const draft = { name: "Safety", prompt: "Check", trigger: { type: "manual" }, model: { mode: "default" }, thinking: { mode: "default" } };
+    await expect(f.query({ action: "create", draft })).rejects.toThrow("Offline");
+    expect(aborted).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects implicit creation under degraded coverage, but still accepts exact IDs", async () => {
+    const f = await fixture("local");
+    f.targetIds.splice(0, 1);
+    const input = { action: "create", activate: true, draft: { name: "Safety", prompt: "Check", trigger: { type: "manual" }, model: { mode: "default" }, thinking: { mode: "default" } } };
+    await expect(f.query(input)).rejects.toThrow("Incomplete workspace discovery");
+    expect((await f.query({ ...input, projectId: "p-z-current", workspaceId: "z-current" }))["details"]).toMatchObject({ saved: true });
+  });
+
+  it("does not reveal a stored private scope in timeout diagnostics", async () => {
+    const f = await fixture("local");
+    vi.useFakeTimers();
+    f.resolve.mockImplementation(() => new Promise(() => undefined));
+    const pending = expect(f.query({ action: "inspect", automationId: f.saved[2]?.["id"] })).rejects.toThrow(/^((?!inaccessible).)*stored automation.*budget/u);
+    await vi.advanceTimersByTimeAsync(8000);
+    await pending;
+  });
+
+  // This disk-backed integration fixture commits 100 individual definition transactions.
+  it("pages exact definitions independently of catalogs and rejects cursors from another workspace", { timeout: 30_000 }, async () => {
+    const f = await fixture("local");
+    const store = f.fixtureStore();
+    const def = store.getDefinition(String(f.saved[0]?.["id"]));
+    if (!def) throw new Error("Missing fixture");
+    for (let i = 0; i < 100; i++) store.insertDefinition({ ...def, id: `row-${String(i)}`, name: `Task ${String(i)}` });
+    const input = { action: "list", projectId: "p-a-other", workspaceId: "a-other" };
+    const first = chatRecord((await f.query(input))["details"]);
+    expect(first).toMatchObject({ complete: false, stopReason: "limit" });
+    expect(typeof first["nextAfterId"]).toBe("string");
+    expect((await f.query({ ...input, afterId: first["nextAfterId"] }))["details"]).toMatchObject({ complete: true, workspaces: [{ definitions: [{ id: "row-99" }] }] });
+    await expect(f.query({ ...input, afterId: f.saved[1]?.["id"] })).rejects.toThrow(/cursor/iu);
+    expect(f.projectsList).not.toHaveBeenCalled();
+  });
+
+  it("isolates read-only candidate and saved discovery from unrelated project catalogs", async () => {
+    const f = await fixture("local");
+    f.projectsList.mockRejectedValue(new Error("Offline"));
+    expect((await f.query({ action: "list", scope: "current" }))["details"]).toMatchObject({ readOnlyCandidates: true, workspaces: [{ workspace: { id: "z-current" } }] });
+    const saved = chatRecord((await f.query({ action: "list", scope: "saved" }))["details"]);
+    expect(saved["complete"]).toBe(false);
+    expect(saved["workspaces"]).toContainEqual(expect.objectContaining({ workspace: f.authority("a-other").workspace }));
+    expect(f.projectsList).not.toHaveBeenCalled();
+    expect(f.workspacesList).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the exact session, authority and attestation before clearing a blocker, never running work", async () => {
+    const f = await fixture("local");
+    const store = f.fixtureStore();
+    const automationId = String(f.saved[0]?.["id"]);
+    const definition = store.getDefinition(automationId);
+    if (!definition) throw new Error("Missing fixture");
+    const at = new Date().toISOString();
+    const run = store.createManualRun(definition, "uncertain", at);
+    store.markRunStarting(run.id, "attempt", at);
+    store.recordSession(run.id, "s-exact");
+    store.finishRun(run.id, { status: "unknown", reason: "daemon_restart", completedAt: at });
+    const action = { action: "reconcile", automationId, expectedRevision: 1, runId: run.id, confirmStopped: true };
+    const result = await f.query({ action: "inspect", automationId });
+    expect(result["details"]).toMatchObject({ definition: { diagnostics: { blocker: { sessionId: "s-exact", reason: "daemon_restart" } } } });
+    await expect(f.request("a-other", "manage", { ...action, confirmStopped: false })).rejects.toThrow("confirmStopped");
+    await expect(f.query({ ...action, runId: "not-current" })).rejects.toThrow("blocking run");
+    expect(f.sessionGet).not.toHaveBeenCalled();
+    const snapshot = await f.sessionGet({ sessionId: "s-exact" });
+    f.sessionGet.mockResolvedValueOnce({ ...snapshot, runtime: "busy" }).mockResolvedValueOnce({ ...snapshot, id: "different" });
+    await expect(f.query(action)).rejects.toThrow("busy");
+    await expect(f.query(action)).rejects.toThrow(/verified|Invalid PI WEB host catalog/u);
+    f.sessionGet.mockResolvedValueOnce({ ...snapshot, cwd: "/old-path" });
+    await expect(f.query(action)).rejects.toThrow("verified");
+    f.resolve.mockResolvedValueOnce(f.authority("a-other")).mockRejectedValueOnce(new Error("Revoked"));
+    await expect(f.query(action)).rejects.toThrow("Revoked");
+    f.sessionGet.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ ...snapshot, runtime: "busy" });
+    await expect(f.query(action)).rejects.toThrow("busy");
+    expect(store.hasUnknownRun(automationId)).toBe(true);
+    expect((await f.query(action))["details"]).toMatchObject({ definition: { enabled: false, revision: 2 } });
+    expect(store.hasUnknownRun(automationId)).toBe(false);
+    expect((await f.query({ action: "inspect", automationId }))["details"]).toMatchObject({ runs: [{ status: "unknown", reason: "daemon_restart" }] });
+    await expect(f.query(action)).rejects.toThrow("blocking run");
+    expect(f.createSession).not.toHaveBeenCalled();
+  });
+
+  it("checks the saved run's origin without treating it as an archiveable session", async () => {
+    const f = await fixture("local");
+    const store = f.fixtureStore();
+    const automationId = String(f.saved[0]?.["id"]);
+    const def = store.getDefinition(automationId);
+    if (!def) throw new Error("Missing fixture");
+    const at = new Date().toISOString();
+    store.createManualRun({ ...def, trigger: { type: "watch", originSessionId: "origin", source: { command: "/bin/check", args: [] }, match: "event", intervalMs: 60_000 } }, "notice", at);
+    store.markRunStarting("notice", "a", at);
+    store.finishRun("notice", { status: "unknown", completedAt: at });
+    f.sessionGet.mockResolvedValueOnce({ ...await f.sessionGet({ sessionId: "origin" }), runtime: "busy" });
+    await expect(f.query({ action: "reconcile", automationId, expectedRevision: 1, runId: "notice", confirmStopped: true })).rejects.toThrow("busy");
+    expect(store.hasUnknownRun(automationId)).toBe(true);
+    expect(store.sessionArchivePage(automationId, def.projectId, def.workspaceId)).toEqual([]);
   });
 
   it("preserves unconfirmed work blocking after a chat edit", async () => {
