@@ -368,7 +368,7 @@ export class AutomationsController {
         this.render(state);
         return;
       }
-      const draft: AutomationDraft = editorDraft(editor);
+      const draft = editorDraft(editor);
       await this.mutate(context, { action: "create", projectId: editor.projectId, workspaceId: editor.workspaceId, draft: json(draft) },
         `Automation draft created in project ${editor.projectId}, workspace ${editor.workspaceId}. Open that workspace to enable it.`);
     } else {
